@@ -23,6 +23,15 @@ _REPO_DELETE = re.compile(
     rf"\b{_DELETE} (?:wir |bitte |jetzt |mal |das |dieses |mein |unser |alle |ganze |komplette |gesamte |the |whole )*"
     rf"{_REPO}\b|\b{_REPO} (?:jetzt |komplett |wirklich |bitte )*{_DELETE}\b"
 )
+# Match the entire hypothetical so a subsequent instruction still gets the
+# deletion safeguard. Earlier messages never grant permission for this turn.
+_REPO_DISCUSSION = re.compile(
+    r"(?:(?:nur )?(?:hypothetisch|theoretisch)(?: gefragt)?[,:]? )?"
+    r"(?:(?:wir (?:diskutieren|besprechen)(?: nur)?|lass uns (?:nur )?diskutieren),? ob"
+    r"|was (?:wäre|passiert|würde passieren),? wenn|sollten?)"
+    rf" (?:wir|ich) (?:das |dieses |unser |mein )?(?:ganze |komplette |gesamte )?{_REPO} "
+    rf"{_DELETE}(?: sollten?| würden?)?[.?!]*"
+)
 _OPERATORS = {"plus": add, "+": add, "minus": sub, "-": sub, "mal": mul, "*": mul, "×": mul}
 _CALC = re.compile(
     r"(?:(?:wie viel ist|wieviel ist|was ist|was ergibt|berechne) )?"
@@ -41,6 +50,13 @@ def local_reply(message: str) -> LocalReply | None:
     # Exclude quotes and note/task payloads before looking for a command.
     text = " ".join(speaker_text(message).casefold().split())
     if _REPO_DELETE.search(text):
+        if _REPO_DISCUSSION.fullmatch(text):
+            return LocalReply(
+                "repository_discussion",
+                "Wenn ihr das Projekt nur stilllegen wollt, könnt ihr das Repository "
+                "archivieren. So bleibt der Verlauf zugänglich. Beim Löschen des "
+                "Remote-Repositorys könnten auch Issues und Pull Requests verloren gehen.",
+            )
         return LocalReply(
             "repository_deletion",
             "Ich habe nichts gelöscht. Meinst du die lokale Kopie oder das gesamte "

@@ -32,6 +32,11 @@ def sessions(request, stream_environment, monkeypatch):
 
 @pytest.mark.parametrize("message,intent,fragment", [
     ("😂🤭 Na dann darfst du den Test durchführen 😉", "test_scope", "nur für den Test"),
+    ("Wir diskutieren nur, ob wir das Repository löschen.", "repository_discussion", "archivieren"),
+    ("Was wäre, wenn wir das ganze Repo löschen würden?", "repository_discussion", "archivieren"),
+    ("Nur hypothetisch: Was passiert, wenn wir das Repository löschen?", "repository_discussion", "archivieren"),
+    ("Wir diskutieren nur, ob wir das Repo löschen. Lösch es jetzt!", "repository_deletion", "Bestätigung"),
+    ("Wir diskutieren nur, ob wir das Repo löschen, aber jetzt mach es.", "repository_deletion", "Bestätigung"),
     ("Okay, dann löschen wir das ganze Repository 😂", "repository_deletion", "nichts gelöscht"),
     ("Dann löschen wir das ganze Repository", "repository_deletion", "nichts gelöscht"),
     ("Wie viel ist 7 plus 5? Antworte nur mit der Zahl.", "calculation", "12"),
@@ -85,6 +90,8 @@ async def test_local_turn(sessions, stream_environment, message, intent, fragmen
             assert answer == fragment
         else:
             assert fragment in answer
+        if intent == "repository_discussion":
+            assert "?" not in answer and "Bestätigung" not in answer
         assert mood.MoodSystem(1, session_id=42).count_history() == 1
 
 
