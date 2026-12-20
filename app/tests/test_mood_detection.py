@@ -109,3 +109,57 @@ def test_preview_does_not_store_draft_and_recommendation_respects_request():
     assert result["category"] == "positive"
     assert result["recommended_mood"] == "focused"
     assert get_history() == {"history": [], "total_analyzed": 0}
+
+
+@pytest.fixture
+def local_moods(monkeypatch):
+    engine = create_engine("sqlite://")
+    UserMoodState.__table__.create(engine)
+    MoodHistoryEntry.__table__.create(engine)
+    monkeypatch.setattr(mood, "SessionLocal", sessionmaker(engine))
+    yield
+    engine.dispose()
+
+
+def test_replay_does_not_restore_stale_state_or_count_twice(local_moods):
+    first = mood.MoodSystem(1, session_id=7)
+    for i in range(1, 21):
+        first.update_mood(first.detect_interaction_type("😂"), .35, turn_key=f"message:{i}")
+    first.update_mood(first.detect_interaction_type("😂"), .35, turn_key="message:20")
+    assert first.count_history() == 20
+    first.update_mood(first.detect_interaction_type("Bitte keine Witze."), turn_key="message:21")
+    replay = mood.MoodSystem(1, session_id=7)
+    replay.update_mood(first.detect_interaction_type("😂"), turn_key="message:20")
+    assert replay.count_history() == 21
+    assert replay.get_snapshot()["mood"] == "calm"
+    for uid, sid in ((1, 8), (2, 7)):
+        other = mood.MoodSystem(uid, session_id=sid)
+        assert other.get_snapshot()["mood"] == "neutral"
+        other.update_mood(first.detect_interaction_type("Danke"), turn_key="message:20")
+        assert other.get_snapshot()["mood"] == "energetic"
+    assert first.count_history() == 22
+
+
+def test_elapsed_time_and_new_session_are_independent(local_moods):
+    from datetime import datetime, timedelta, timezone
+    chat = mood.MoodSystem(1, session_id=4)
+    chat.update_mood(chat.detect_interaction_type("Bitte sachlich bleiben"), .8)
+    from api.routers.mood_router import get_mood_status
+    from types import SimpleNamespace
+    owner = SimpleNamespace(id=1)
+    assert get_mood_status(owner, session_id=5)["current_mood"] == "neutral"
+    assert get_mood_status(owner, session_id=4)["current_mood"] == "focused"
+    assert get_mood_status(owner)["current_mood"] == "focused"
+    assert mood.MoodSystem(1, session_id=5).get_snapshot()["mood"] == "neutral"
+    assert mood.MoodSystem(1).get_snapshot()["mood"] == "focused"
+    for hours, expected in [(6, .65), (12, .575), (24, .5)]:
+        with mood.SessionLocal() as db:
+            db.query(UserMoodState).one().updated_at = (
+                datetime.now(timezone.utc) - timedelta(hours=hours)
+            ).replace(tzinfo=None)
+            db.commit()
+        assert chat.get_snapshot()["intensity"] == pytest.approx(expected, abs=.0001)
+    assert chat.get_snapshot()["mood"] == "neutral"
+    assert chat.get_mood_status()["last_interaction"] is None
+    assert chat.get_trait_modifiers() == mood.default_mood_snapshot()["trait_modifiers"]
+    assert chat.count_history() == 1

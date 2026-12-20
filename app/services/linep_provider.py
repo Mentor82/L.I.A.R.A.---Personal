@@ -383,6 +383,8 @@ class LinepChatProvider:
                             self._parse_tool_call(event.payload)
                             loop.call_soon_threadsafe(queue.put_nowait, (("tool_call", event.payload), None))
                         elif event.event_type == EventType.COMPLETED:
+                            if getattr(event, "finish_reason", None) == "length":
+                                raise LinepUnavailableError("LiNeP output limit reached")
                             completed = True
                             break
                         elif event.event_type in (EventType.FAILED, EventType.CANCELLED, EventType.ERROR):

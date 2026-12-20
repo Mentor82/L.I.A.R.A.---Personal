@@ -63,7 +63,7 @@ class TestChatStreamingLock(unittest.IsolatedAsyncioTestCase):
                                             action_result=action, user_id=7, session_id=None)
             events = [json.loads(chunk[6:]) async for chunk in stream if chunk.startswith("data: ")]
             self.assertEqual(next(e["mood"] for e in events if e["type"] == "metadata"), "supportive")
-            mood.return_value.update_mood.assert_called_once_with(InteractionType.STRESSED_USER, intensity=0.5)
+            mood.return_value.update_mood.assert_called_once_with(InteractionType.STRESSED_USER, intensity=0.5, turn_key=None)
 
     def test_lock_constants(self):
         """Verify that lease TTL is short for fast crash-recovery, while acquire timeout allows long turns."""

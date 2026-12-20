@@ -220,11 +220,12 @@ function Chat() {
   // A stream supplies its own tone. Ignore any older status request until it ends.
   useEffect(() => {
     if (generating) return;
+    setCurrentMood(null);
     let active = true;
     let timer;
     const fetchMood = async () => {
       try {
-        const data = await moodAPI.getStatus();
+        const data = await moodAPI.getStatus(activeSessionId);
         if (active) setCurrentMood(data.current_mood);
       } catch (error) {
         if (active) console.error('Error loading mood:', error);
@@ -237,7 +238,7 @@ function Chat() {
       active = false;
       clearTimeout(timer);
     };
-  }, [generating]);
+  }, [generating, activeSessionId]);
 
   // Catch-all for activeSessionId changing via any path (new session,
   // mount-time restore, etc.) - switchSession's own explicit reset above

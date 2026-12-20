@@ -17,6 +17,7 @@ import requests
 import httpx
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
+from uuid import UUID
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -84,6 +85,7 @@ class StreamChatRequest(BaseModel):
     context: Optional[str] = None
     max_tokens: Optional[int] = 2000
     session_id: Optional[int] = None
+    turn_id: Optional[UUID] = None
     images: Optional[List[str]] = None
 
 
@@ -332,7 +334,7 @@ async def stream_chat(
             username=current_user.username,
             personality=user_prefs['personality'],
             custom_instructions=user_prefs['custom_instructions'],
-            user_message_id=None,
+            turn_id=request.turn_id,
             memory_enabled=user_prefs['memory_enabled'],
             used_tools=used_tools,
             session_lock=None,

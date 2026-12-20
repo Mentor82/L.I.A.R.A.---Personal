@@ -48,7 +48,9 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
 
         mock_mood_state = MagicMock()
         mock_mood_state.current_mood = "neutral"
-        mock_mood_state.intensity = 1.0
+        mock_mood_state.updated_at = None
+        mock_mood_state.mood_intensity = 1.0
+        self.mock_db.query.return_value.filter_by.return_value.first.return_value = None
         mock_mood_state.confidence = 1.0
         self.mock_db.query.return_value.filter.return_value.first.return_value = mock_mood_state
         self.mock_db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = mock_mood_state

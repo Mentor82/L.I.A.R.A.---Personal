@@ -1,5 +1,6 @@
 """Chat Router - API Endpoints für Liara Konversation."""
 from fastapi import APIRouter, HTTPException, Depends, status, UploadFile, File, Form
+from uuid import UUID
 from pydantic import BaseModel
 from typing import Optional, List, Dict
 import base64
@@ -471,6 +472,7 @@ class ChatRequest(BaseModel):
     # of relying on the client to post the assistant reply back afterward -
     # the client can no longer choose what gets stored as "assistant".
     session_id: Optional[int] = None
+    turn_id: Optional[UUID] = None
 
 
 class ChatResponse(BaseModel):
@@ -656,12 +658,21 @@ async def chat_with_liara(
                     action_result = await executor.execute_list_notes(current_user.id, request.message)
         
         # 3. Mood-Detection und Update (per-user, DB-backed)
-        mood_system = MoodSystem(current_user.id)
+        mood_system = MoodSystem(current_user.id, session_id=request.session_id)
         interaction_type = MoodSystem.detect_interaction_type(request.message)
-        new_mood = mood_system.update_mood(interaction_type, intensity=MoodSystem.chat_intensity(request.message, interaction_type))
+        intensity = MoodSystem.chat_intensity(request.message, interaction_type)
+
+        def finish_mood(answer):
+            if not answer or not answer.strip():
+                raise HTTPException(status_code=502, detail="Keine abschließende Antwort erhalten.")
+            return mood_system.update_mood(
+                interaction_type, intensity=intensity,
+                turn_key=f"turn:{request.turn_id}" if request.turn_id else None,
+            )
         
         # 4. Bestätigung oder Rückfrage direkt an den Nutzer zurückgeben
         if action_result and (action_result.get('success') or action_result.get('needs_clarification')):
+            new_mood = finish_mood(action_result.get('message'))
             if request.session_id:
                 persist_chat_turn(request_db, request.session_id, current_user.id, request.message, action_result['message'], model=request.model or "llama3.2:3b", mood=new_mood.value)
             return ChatResponse(
@@ -732,7 +743,7 @@ async def chat_with_liara(
             # Fallback auf Default Prompt
             combined_prompt = f"{LIARA_SYSTEM_PROMPT}{temporal_context}\n\n{personality_instructions_block}\n\n{tool_system_prompt}"
         
-        mood_modifier = mood_system.get_system_prompt_modifier()
+        mood_modifier = MoodSystem.response_snapshot(mood_system.get_snapshot(), interaction_type, intensity)["modifier"]
         context_with_mood = f"Mood: {mood_modifier}"
         
         # Original context from request
@@ -811,6 +822,7 @@ async def chat_with_liara(
                 custom_system_prompt=combined_prompt
             )
         
+        new_mood = finish_mood(response_text)
         # Mirko Debug Logging
         if should_log_for_user(current_user.username):
             mlogger.log_response_sent(
@@ -863,7 +875,10 @@ async def chat_with_liara(
                 timeout=120  # Erhöht von 60 auf 120 Sekunden
             )
             response.raise_for_status()
-            response_text = response.json()["message"]["content"]
+            result = response.json()
+            response_text = result["message"]["content"]
+            if not result.get("done") or result.get("done_reason") == "length" or not response_text.strip():
+                raise ValueError("Keine vollständige Antwort erhalten.")
 
             if request.session_id:
                 persist_chat_turn(request_db, request.session_id, current_user.id, request.message, response_text, model=request.model or "llama3.2:3b")

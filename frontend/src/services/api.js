@@ -81,8 +81,9 @@ export const moodAPI = {
   /**
    * Hole aktuellen Mood-Status
    */
-  async getStatus() {
-    return apiFetch('/mood/status');
+  async getStatus(sessionId) {
+    const query = sessionId == null ? '' : `?session_id=${encodeURIComponent(sessionId)}`;
+    return apiFetch(`/mood/status${query}`);
   },
 
   /**

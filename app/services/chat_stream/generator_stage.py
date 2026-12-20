@@ -55,7 +55,7 @@ from services.chat_stream.generator_helpers import (
     _append_linep_tool_call,
     _handle_workspace_artifact_blocks,
     calculate_usage_stats,
-    web_search_events,
+    web_search_events, _answer_error, tool_result_events,
 )
 from services.chat_stream.request_stage import chat_tools, ollama_payload, prepare_context
 
@@ -85,6 +85,7 @@ async def stream_ollama_response(
     conversation_history: Optional[List[Dict]] = None,
     session_lock=None,
     images: Optional[List[str]] = None,
+    turn_id=None,
 ) -> AsyncGenerator[str, None]:
     """Streame Ollama-Response via Server-Sent Events."""
     use_cluster = cluster_configured()
@@ -122,7 +123,7 @@ async def stream_ollama_response(
     if session_lock is not None:
         lock_watchdog_task = asyncio.create_task(watchdog_fn(session_lock, lock_lost_event))
 
-    mood_system = mood_cls(user_id)
+    mood_system = mood_cls(user_id, session_id=session_id)
     interaction_type = mood_cls.detect_interaction_type(message)
     intensity = MoodSystem.chat_intensity(message, interaction_type)
     mood_snapshot = MoodSystem.response_snapshot(mood_system.get_snapshot(), interaction_type, intensity)
@@ -147,6 +148,12 @@ async def stream_ollama_response(
             logger.error(f"Turn history read and user turn persistence failed: {e}")
         finally:
             db_turn.close()
+
+    # Retransmitted requests can get a different DB message ID. Prefer
+    # their stable client UUID, falling back to an existing persisted ID.
+    turn_key = f"turn:{turn_id}" if turn_id else (
+        f"message:{user_message_id}" if user_message_id is not None else None
+    )
 
     vision_context = ""
     if images and len(images) > 0:
@@ -230,7 +237,10 @@ async def stream_ollama_response(
         if action_result:
             yield f"data: {json.dumps({'type': 'action_result', 'result': action_result})}\n\n"
             if action_result.get('success') or action_result.get('needs_clarification'):
-                confirmation_text = action_result.get('message', 'Aktion erfolgreich ausgeführt')
+                confirmation_text = action_result.get('message')
+                if not confirmation_text or not confirmation_text.strip():
+                    yield _answer_error("empty_response")
+                    return
                 if user_id and session_id:
                     db_shortcut = SessionLocal()
                     try:
@@ -240,7 +250,7 @@ async def stream_ollama_response(
                         db_shortcut.close()
                 if user_id is not None:
                     _check_lock_held()
-                    mood_system.update_mood(interaction_type, intensity=intensity)
+                    mood_system.update_mood(interaction_type, intensity=intensity, turn_key=turn_key)
                 yield f"data: {json.dumps({'type': 'content', 'text': confirmation_text})}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'action_executed': bool(action_result.get('success'))})}\n\n"
                 return
@@ -286,6 +296,8 @@ async def stream_ollama_response(
             factcheck_extractor = FactCheckBlockExtractor()
             artifact_extractor = WorkspaceArtifactBlockExtractor()
             toolcall_extractor = ToolCallBlockExtractor() if transport == "linep" else None
+            # LiNeP raises on missing COMPLETED. Ollama requires explicit done.
+            completed = transport == "linep"
             turn_content = ""
             turn_tool_calls = []
 
@@ -485,7 +497,14 @@ async def stream_ollama_response(
                                                     pass
                                                 yield f"data: {json.dumps({'type': 'content', 'text': content_part})}\n\n"
 
+                                    if chunk.get("error"):
+                                        yield _answer_error("provider_error")
+                                        return
                                     if chunk.get("done", False):
+                                        if chunk.get("done_reason") == "length":
+                                            yield _answer_error("length")
+                                            return
+                                        completed = True
                                         if chunk.get("prompt_eval_count"):
                                             total_prompt_tokens = chunk.get("prompt_eval_count", 0)
                                         if chunk.get("eval_count"):
@@ -545,6 +564,9 @@ async def stream_ollama_response(
                                 except json.JSONDecodeError:
                                     continue
 
+            if not completed:
+                yield _answer_error("missing_terminal")
+                return
             if turn_tool_calls and iteration < MAX_AGENT_ITERATIONS:
                 agent_tool_used = True
                 messages.append({
@@ -584,44 +606,12 @@ async def stream_ollama_response(
                     agent_steps[-1]["status"] = "done" if tool_result.get("success") else "error"
                     yield f"data: {json.dumps({'type': 'agent_steps', 'items': agent_steps})}\n\n"
 
+                    for event in tool_result_events(tool_name, tool_result, session_id):
+                        yield event
                     inner_result = tool_result.get("result") or {}
-                    if tool_result.get("success") and inner_result.get("type") == "web":
-                        web_source_items = [
-                            {
-                                "id": f"source-{i}",
-                                "title": s.get("title", ""),
-                                "url": s.get("url", ""),
-                                "domain": s.get("domain", ""),
-                                "published_at": s.get("published_at"),
-                                "dated": s.get("dated", False)
-                            }
-                            for i, s in enumerate(inner_result.get("sources", []))
-                        ]
-                        yield f"data: {json.dumps({'type': 'web_sources', 'items': web_source_items})}\n\n"
-
-                    if tool_result.get("success") and inner_result.get("type") == "images":
-                        image_result_items = [
-                            {
-                                "id": f"image-{i}",
-                                "url": img.get("img_src", ""),
-                                "thumbnail": img.get("thumbnail_src") or img.get("img_src", ""),
-                                "title": img.get("title", ""),
-                                "sourceUrl": img.get("source_url", ""),
-                                "domain": img.get("domain", "")
-                            }
-                            for i, img in enumerate(inner_result.get("images", []))
-                        ]
-                        yield f"data: {json.dumps({'type': 'image_results', 'items': image_result_items})}\n\n"
-
                     if tool_result.get("success") and inner_result.get("type") == "tasks":
                         full_tasks_items = inner_result.get("items", [])
                         yield f"data: {json.dumps({'type': 'tasks', 'items': full_tasks_items})}\n\n"
-
-                    if tool_name == "workspace_propose_change" and tool_result.get("success") and inner_result.get("proposed"):
-                        yield f"data: {json.dumps({'type': 'workspace_proposal', 'proposal_id': inner_result.get('proposal_id'), 'filename': inner_result.get('filename'), 'action': inner_result.get('action'), 'session_id': session_id})}\n\n"
-
-                    if tool_name == "workspace_propose_dependency_change" and tool_result.get("success") and inner_result.get("proposed"):
-                        yield f"data: {json.dumps({'type': 'workspace_proposal', 'proposal_id': inner_result.get('proposal_id'), 'filename': inner_result.get('package'), 'action': inner_result.get('action'), 'session_id': session_id})}\n\n"
 
                     tool_message = {"role": "tool", "content": json.dumps(tool_result)}
                     if tc.get("id"):
@@ -630,17 +620,23 @@ async def stream_ollama_response(
 
                 continue
 
+            # Authenticated chat expects a visible final answer. Tool success
+            # and text emitted before a tool call do not satisfy that contract.
+            if turn_tool_calls or not turn_content.strip():
+                yield _answer_error("empty_response")
+                return
             break
 
-        try:
-            if username and should_log_for_user(username):
-                mlogger.log_sse_chunk("done", metadata={"mood_updated": True})
-        except:
-            pass
-
+        mood_updated = False
         if user_id is not None:
             _check_lock_held()
-            mood_system.update_mood(interaction_type, intensity=intensity)
+            mood_system.update_mood(interaction_type, intensity=intensity, turn_key=turn_key)
+            mood_updated = mood_system.last_update_applied
+        try:
+            if username and should_log_for_user(username):
+                mlogger.log_sse_chunk("done", metadata={"mood_updated": mood_updated})
+        except Exception:
+            logger.debug("Could not log completion", exc_info=True)
 
         usage_info = calculate_usage_stats(
             prompt_tokens=total_prompt_tokens,
@@ -654,7 +650,7 @@ async def stream_ollama_response(
         if user_id is not None and session_id is not None and full_response_text:
             _check_lock_held()
             persisted_attempted = True
-            yield f"data: {json.dumps({'type': 'done', 'mood_updated': True, 'usage': usage_info})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'mood_updated': mood_updated, 'usage': usage_info})}\n\n"
 
             persisted_message_id = None
             try:
@@ -663,7 +659,7 @@ async def stream_ollama_response(
                 logger.error(f"Assistant message persistence task failed: {e}")
             yield f"data: {json.dumps({'type': 'persisted', 'success': persisted_message_id is not None, 'message_id': persisted_message_id})}\n\n"
         else:
-            yield f"data: {json.dumps({'type': 'done', 'mood_updated': True, 'usage': usage_info})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'mood_updated': mood_updated, 'usage': usage_info})}\n\n"
 
     except SessionLockLostError as e:
         logger.error("Turn aborted due to lock lease loss (session=%s): %s", session_id, e)
@@ -687,7 +683,7 @@ async def stream_ollama_response(
         yield f"data: {json.dumps({'type': 'error', 'error': {'error_type': 'unknown_error', 'message': f'Unbekannter Fehler: {str(e)}', 'timestamp': datetime.now().isoformat(), 'recoverable': False, 'suggestion': 'Kontaktiere System-Admin'}})}\n\n"
 
     finally:
-        if not lock_lost_event.is_set() and not persisted_attempted and full_response_text and user_id is not None and session_id is not None:
+        if not lock_lost_event.is_set() and not persisted_attempted and full_response_text.strip() and user_id is not None and session_id is not None:
             try:
                 await asyncio.to_thread(_persist_turn, True)
             except Exception as e:

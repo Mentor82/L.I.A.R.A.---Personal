@@ -8,7 +8,7 @@ each with its own process memory), and it reset to neutral on every backend
 reload/restart. Storing it in Postgres fixes all three at once since the DB
 is the one thing every process actually shares.
 """
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Index
 from sqlalchemy.sql import func
 from core.database import Base
 
@@ -19,6 +19,7 @@ class UserMoodState(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), unique=True, nullable=False, index=True)
+    last_session_id = Column(Integer, nullable=True)
     current_mood = Column(String(20), nullable=False, default="neutral")
     mood_intensity = Column(Float, nullable=False, default=0.5)
     confidence = Column(Float, nullable=False, default=0.8)
@@ -32,6 +33,11 @@ class MoodHistoryEntry(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    __table_args__ = (
+        Index("uq_mood_turn", "user_id", "session_id", "turn_key", unique=True),
+    )
+    session_id = Column(Integer, nullable=False, server_default="0")
+    turn_key = Column(String(64), nullable=True)
     mood = Column(String(20), nullable=False)
     intensity = Column(Float, nullable=False)
     confidence = Column(Float, nullable=False)

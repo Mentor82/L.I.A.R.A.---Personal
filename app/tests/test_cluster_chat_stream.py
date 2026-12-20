@@ -189,3 +189,107 @@ def test_nonstream_cluster_failure_has_no_http_fallback():
         with pytest.raises(LinepUnavailableError):
             OllamaClient().chat("Frage")
     local.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_successful_tool_with_no_final_answer_is_not_chat_success(stream_environment):
+    async def stream(model, messages, *args, **kwargs):
+        if messages[-1]["role"] != "tool":
+            yield "content", "Ich prüfe das."
+            yield "tool_call", json.dumps({"function": {"name": "get_current_time", "arguments": {}}})
+        else:
+            yield "content", "  "
+
+    provider = MagicMock()
+    provider.chat_stream = stream
+    executor = MagicMock()
+    executor.execute = AsyncMock(return_value={"success": True, "result": {}})
+    with patch("services.chat_stream.generator_stage.get_linep_provider", return_value=provider), \
+         patch("services.chat_stream.generator_stage.get_tool_executor", return_value=executor), \
+         patch.object(router.MoodSystem, "update_mood") as update:
+        events = decode([line async for line in stream_ollama_response(
+            "Wie spät ist es?", user_id=1, session_lock=stream_environment.mock_lock)])
+    assert [e["items"][-1]["status"] for e in events if e["type"] == "agent_steps"] == ["running", "done"]
+    assert events[-1]["error"]["error_type"] == "empty_response"
+    assert not any(e["type"] == "done" for e in events)
+    update.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal,reason", [
+    (None, "missing_terminal"),
+    ({"done": True, "done_reason": "length"}, "length"),
+    ({"error": "diagnostic"}, "provider_error"),
+])
+async def test_incomplete_ollama_answer(terminal, reason):
+    async def chunks():
+        yield json.dumps({"message": {"content": "Teilantwort"}})
+        if terminal:
+            yield json.dumps(terminal)
+
+    fixture = stream_fixtures.TestChatStreamE2E()
+    fixture.setUp()
+    try:
+        with patch("services.chat_stream.generator_stage.cluster_configured", return_value=False), \
+             patch("services.chat_stream.generator_stage.model_supports_tools", new_callable=AsyncMock, return_value=False), \
+             patch.object(router, "get_model_num_predict", new_callable=AsyncMock, return_value=256), \
+             patch.object(router.httpx, "AsyncClient") as client, \
+             patch.object(router.MoodSystem, "update_mood") as update:
+            client.return_value.__aenter__.return_value = client.return_value
+            response = MagicMock()
+            client.return_value.stream.return_value.__aenter__.return_value = response
+            response.aiter_lines.side_effect = chunks
+            events = decode([line async for line in stream_ollama_response(
+                "Hallo", user_id=1, session_lock=fixture.mock_lock)])
+        assert events[-1]["error"]["error_type"] == reason
+        assert not any(e["type"] == "done" for e in events)
+        update.assert_not_called()
+    finally:
+        fixture.tearDown()
+
+
+@pytest.mark.asyncio
+async def test_chat_retry_uuid_survives_new_database_message_id(stream_environment, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from liara_engine.memory import mood_system as mood
+    from api.models.mood_state import UserMoodState, MoodHistoryEntry
+
+    engine = create_engine("sqlite://")
+    UserMoodState.__table__.create(engine)
+    MoodHistoryEntry.__table__.create(engine)
+    monkeypatch.setattr(mood, "SessionLocal", sessionmaker(engine))
+    request = router.StreamChatRequest(message="Danke", session_id=42,
+                                       turn_id="b514d592-6dd1-4897-9209-c69a6430ecef")
+
+    async def stream(*args, **kwargs):
+        yield "content", "Bitte!"
+
+    provider = MagicMock()
+    provider.chat_stream = stream
+    with patch("services.chat_stream.generator_stage.get_linep_provider", return_value=provider), \
+         patch("services.chat_stream.generator_stage.persist_user_turn_under_lock", side_effect=[11, 12]), \
+         patch("services.chat_stream.generator_stage.persist_assistant_turn", return_value=77):
+        for expected in [True, False]:
+            events = decode([line async for line in stream_ollama_response(
+                request.message, user_id=1, session_id=request.session_id, turn_id=request.turn_id,
+                conversation_history=[], memory_enabled=False, session_lock=stream_environment.mock_lock)])
+            assert next(e["mood_updated"] for e in events if e["type"] == "done") is expected
+    assert mood.MoodSystem(1).count_history() == 1
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_whitespace_is_not_saved_as_interrupted_answer(stream_environment):
+    async def stream(*args, **kwargs):
+        yield "content", "  \n "
+
+    provider = MagicMock()
+    provider.chat_stream = stream
+    with patch("services.chat_stream.generator_stage.get_linep_provider", return_value=provider), \
+         patch("services.chat_stream.generator_stage.persist_assistant_turn") as persist:
+        events = decode([line async for line in stream_ollama_response(
+            "Hallo", user_id=1, session_id=42, user_message_id=7, memory_enabled=False,
+            conversation_history=[], session_lock=stream_environment.mock_lock)])
+    assert events[-1]["error"]["error_type"] == "empty_response"
+    persist.assert_not_called()

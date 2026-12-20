@@ -31,15 +31,14 @@ class MoodDetectRequest(BaseModel):
 
 
 @router.get("/status")
-def get_mood_status(current_user: User = Depends(require_active_user)):
+def get_mood_status(current_user: User = Depends(require_active_user), session_id: int | None = None):
     """
     🌙 Hole aktuellen Mood-Status des eingeloggten Users.
 
     Returns:
         Aktueller Mood, Intensity, Trait-Modifiers
     """
-    mood_system = MoodSystem(current_user.id)
-    return mood_system.get_mood_status()
+    return MoodSystem(current_user.id, session_id=session_id).get_mood_status()
 
 
 @router.post("/update")

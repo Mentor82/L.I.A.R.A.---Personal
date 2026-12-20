@@ -123,3 +123,51 @@ def web_search_events(web_search_intent, web_search_type, web_search_data, web_s
             yield f"data: {json.dumps({'type': 'web_sources', 'items': web_source_items})}\n\n"
         elif web_search_data:
             yield f"data: {json.dumps({'type': 'web_results', 'results': web_search_data, 'search_type': web_search_type, 'risk_score': web_search_risk_score or 0})}\n\n"
+
+
+def _answer_error(reason):
+    messages = {
+        "empty_response": "Keine abschließende Antwort erhalten. Bereits ausgeführte Aktionen bitte prüfen.",
+        "length": "Die Antwort wurde am Ausgabelimit abgeschnitten.",
+        "missing_terminal": "Der Abschluss der Antwort konnte nicht bestätigt werden.",
+        "provider_error": "Der Modelldienst hat einen Fehler gemeldet.",
+    }
+    error = {"error_type": reason, "message": messages[reason]}
+    return "data: " + json.dumps({"type": "error", "error": error}) + "\n\n"
+
+
+def tool_result_events(tool_name, tool_result, session_id):
+    inner_result = tool_result.get("result") or {}
+    if tool_result.get("success") and inner_result.get("type") == "web":
+        web_source_items = [
+            {
+                "id": f"source-{i}",
+                "title": s.get("title", ""),
+                "url": s.get("url", ""),
+                "domain": s.get("domain", ""),
+                "published_at": s.get("published_at"),
+                "dated": s.get("dated", False)
+            }
+            for i, s in enumerate(inner_result.get("sources", []))
+        ]
+        yield f"data: {json.dumps({'type': 'web_sources', 'items': web_source_items})}\n\n"
+
+    if tool_result.get("success") and inner_result.get("type") == "images":
+        image_result_items = [
+            {
+                "id": f"image-{i}",
+                "url": img.get("img_src", ""),
+                "thumbnail": img.get("thumbnail_src") or img.get("img_src", ""),
+                "title": img.get("title", ""),
+                "sourceUrl": img.get("source_url", ""),
+                "domain": img.get("domain", "")
+            }
+            for i, img in enumerate(inner_result.get("images", []))
+        ]
+        yield f"data: {json.dumps({'type': 'image_results', 'items': image_result_items})}\n\n"
+
+    if tool_name == "workspace_propose_change" and tool_result.get("success") and inner_result.get("proposed"):
+        yield f"data: {json.dumps({'type': 'workspace_proposal', 'proposal_id': inner_result.get('proposal_id'), 'filename': inner_result.get('filename'), 'action': inner_result.get('action'), 'session_id': session_id})}\n\n"
+
+    if tool_name == "workspace_propose_dependency_change" and tool_result.get("success") and inner_result.get("proposed"):
+        yield f"data: {json.dumps({'type': 'workspace_proposal', 'proposal_id': inner_result.get('proposal_id'), 'filename': inner_result.get('package'), 'action': inner_result.get('action'), 'session_id': session_id})}\n\n"

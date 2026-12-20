@@ -225,6 +225,12 @@ Der persönliche Verlauf liegt pro Benutzer in PostgreSQL. GET /mood/history lie
 
 Der Streaming-Chat plant den Antwortstil anhand der aktuellen Nachricht. Er verwendet ihn für den Prompt, die Metadaten und die gespeicherte Antwort. Nach einer regulären Antwort oder einer direkten Aktionsbestätigung wird der Zustand aktualisiert. Die Vorschau beim Tippen ändert ihn nicht.
 
+Der angemeldete Chat erwartet eine sichtbare Abschlussantwort. Eine erfolgreiche Werkzeugausführung allein genügt dafür nicht. Bleibt die abschließende Antwort leer, fehlt die Abschlussmeldung oder meldet der Anbieter ein erreichtes Ausgabelimit, erzeugt der Stream keinen erfolgreichen Chatabschluss und keinen neuen Stimmungseintrag. Eine schon ausgeführte Aktion kann dennoch wirksam sein. Vor einer Wiederholung das Ergebnis prüfen.
+
+Der Client erzeugt für jede neue Nachricht eine UUID als `turn_id`. Bei erneutem Versand derselben Nachricht müssen Sitzung und UUID gleich bleiben. Die automatische Token-Erneuerung verwendet denselben Request-Body. Das Backend zählt eine solche Nachricht pro Konto und Sitzung höchstens einmal im Stimmungsverlauf. Ohne UUID verwendet der Streaming-Generator die gespeicherte Nachrichten-ID, sofern vorhanden. Die Garantie umfasst ausschließlich die Stimmungsänderung. Sie verhindert keine erneute Ausführung von Werkzeugen oder zusätzliche Chatnachrichten.
+
+Das Dashboard zeigt den letzten kontoweiten Zustand. Der Chat übernimmt ihn nur, wenn er aus derselben Sitzung stammt. Bei einem Wechsel startet der Antwortkontext neutral, auch bei der Rückkehr aus einem anderen aktiven Chat. Die Abweichung der Intensität vom Referenzwert 0,5 halbiert sich alle sechs Stunden. Nach 24 Stunden gilt der neutrale Ausgangszustand. Die Berechnung beim Lesen erzeugt keine Verlaufseinträge. Vor dem Start des geänderten Backends ist die Alembic-Migration `a12f4ed601ac` erforderlich.
+
 Die Intensität steuert die Gewichtung der Stileigenschaften. Ein einzelnes Emoji ohne Text zählt bei einem erkannten Signal mit 0,35, ein normaler Austausch mit 0,5, bestimmte verstärkte Formulierungen mit 0,7 und ein ausdrücklicher Stilwunsch mit 0,8. Wiederholung allein erhöht die Intensität nicht. Das API-Feld confidence ist ein interner Regelwert ohne statistische Kalibrierung.
 
 Die Zuordnungen und Prompttexte stehen in [mood_system.py](../app/liara_engine/memory/mood_system.py). Beispiele und Grenzfälle stehen in [test_mood_detection.py](../app/tests/test_mood_detection.py).

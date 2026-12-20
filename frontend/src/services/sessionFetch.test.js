@@ -22,8 +22,10 @@ beforeEach(() => {
 });
 
 test('parallel API and SSE requests share one rotation and preserve custom headers', async () => {
+  const turnIds = [];
   let rotations = 0;
   globalThis.fetch = async (url, options) => {
+    if (url === '/api/chat/stream') turnIds.push(JSON.parse(options.body).turn_id);
     if (url === '/api/auth/refresh') {
       rotations++;
       assert.equal(JSON.parse(options.body).refresh_token, 'original');
@@ -43,6 +45,8 @@ test('parallel API and SSE requests share one rotation and preserve custom heade
   assert.equal(rotations, 1);
   assert.equal(results.filter(result => result?.ok).length, 12);
   assert.deepEqual(events, ['done']);
+  assert.match(turnIds[0], /^[0-9a-f-]{36}$/);
+  assert.deepEqual(turnIds, [turnIds[0], turnIds[0]]);
   assert.equal(store.get('liara_refresh_token'), 'next');
 });
 
@@ -113,4 +117,13 @@ test('switching calendar views cancels the previous request without refreshing t
   await assert.rejects(calendarAPI.getAll({ limit: 500 }, { signal: controller.signal }), /401/);
   assert.deepEqual(calls, ['/api/calendar/?limit=500']);
   assert.equal(reloads, 0);
+});
+
+test('chat rejects EOF without a terminal event and preserves an explicit retry ID', async () => {
+  const turn = crypto.randomUUID();
+  globalThis.fetch = async (_, options) => {
+    assert.equal(JSON.parse(options.body).turn_id, turn);
+    return new Response('data: {"type":"content","text":"Teilantwort"}\n\n');
+  };
+  await assert.rejects(streamChatSSE('/api/chat/stream', { turn_id: turn }), /Abschluss/);
 });

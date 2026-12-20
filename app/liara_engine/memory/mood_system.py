@@ -11,6 +11,7 @@ Version speichert den State pro User in Postgres, wodurch alle Prozesse
 denselben State sehen und er Restarts übersteht.
 """
 
+from datetime import datetime, timezone
 from enum import Enum
 import re
 from typing import Dict, List
@@ -94,8 +95,32 @@ class MoodSystem:
     müssen (gleiches Muster wie store_memory_async in chat_streaming.py).
     """
 
-    def __init__(self, user_id: int):
+    def __init__(self, user_id: int, session_id: int | None = None):
         self.user_id = user_id
+        self.session_id = session_id
+        self.last_update_applied = False
+
+    def _effective(self, state):
+        """Project the last account state without writing on reads.
+
+        A different chat starts neutral. Six-hour half-life, hard expiry
+        after one day. Database timestamps are naive UTC.
+        """
+        neutral = (DEFAULT_MOOD, DEFAULT_INTENSITY, DEFAULT_CONFIDENCE, None)
+        if self.session_id is not None and state.last_session_id != self.session_id:
+            return neutral
+        if not state.updated_at:
+            return neutral
+        elapsed = max(0, (datetime.now(timezone.utc) - state.updated_at.replace(tzinfo=timezone.utc)).total_seconds())
+        if elapsed >= 86400:
+            return neutral
+        weight = 0.5 ** (elapsed / 21600)
+        return (
+            MoodState(state.current_mood),
+            DEFAULT_INTENSITY + (state.mood_intensity - DEFAULT_INTENSITY) * weight,
+            state.confidence,
+            state.last_interaction_type,
+        )
 
     def _get_or_create_state(self, db, for_update: bool = False) -> UserMoodState:
         """
@@ -165,7 +190,7 @@ class MoodSystem:
         return {**snapshot, "mood": target.value, "modifier": MOOD_PROMPTS[target],
                 "intensity": intensity, "confidence": confidence}
 
-    def update_mood(self, interaction_type: InteractionType, intensity: float = 0.5) -> MoodState:
+    def update_mood(self, interaction_type: InteractionType, intensity: float = 0.5, *, turn_key: str | None = None) -> MoodState:
         """
         Persist one interaction and its chosen response style.
 
@@ -178,26 +203,38 @@ class MoodSystem:
         Other users' rows are untouched, so this doesn't serialize across
         users.
         """
+        self.last_update_applied = False
         db = SessionLocal()
         try:
             state = self._get_or_create_state(db, for_update=True)
-            current_mood = MoodState(state.current_mood)
+            # The account row lock spans the lookup, history insert and state
+            # change. The unique index also guards against other writers.
+            if turn_key:
+                previous = db.query(MoodHistoryEntry).filter_by(
+                    user_id=self.user_id, session_id=self.session_id or 0, turn_key=turn_key
+                ).first()
+                if previous is not None:
+                    return MoodState(previous.mood)
+            current_mood = self._effective(state)[0]
             target, strength, confidence = self._transition(current_mood, interaction_type, intensity)
+            state.last_session_id = self.session_id
+            # Even identical consecutive signals have a new timestamp.
+            state.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
             state.current_mood = target.value
             state.mood_intensity = strength
             state.confidence = confidence
             state.last_interaction_type = interaction_type.value
 
             db.add(MoodHistoryEntry(
-                user_id=self.user_id,
+                user_id=self.user_id, session_id=self.session_id or 0, turn_key=turn_key,
                 mood=state.current_mood,
                 intensity=state.mood_intensity,
                 confidence=state.confidence,
                 interaction_type=interaction_type.value,
             ))
             db.commit()
-
-            return MoodState(state.current_mood)
+            self.last_update_applied = True
+            return target
         finally:
             db.close()
 
@@ -206,11 +243,11 @@ class MoodSystem:
         db = SessionLocal()
         try:
             state = self._get_or_create_state(db)
-            mood = MoodState(state.current_mood)
+            mood, strength, confidence, _ = self._effective(state)
             return {
                 "mood": mood.value,
-                "intensity": state.mood_intensity,
-                "confidence": state.confidence,
+                "intensity": strength,
+                "confidence": confidence,
                 "modifier": MOOD_PROMPTS.get(mood, "Verhalte dich wie gewohnt."),
             }
         finally:
@@ -221,9 +258,9 @@ class MoodSystem:
         db = SessionLocal()
         try:
             state = self._get_or_create_state(db)
-            mood = MoodState(state.current_mood)
+            mood, strength, _, _ = self._effective(state)
             base_modifiers = MOOD_TRAIT_MODIFIERS[mood]
-            return {trait: value * state.mood_intensity for trait, value in base_modifiers.items()}
+            return {trait: value * strength for trait, value in base_modifiers.items()}
         finally:
             db.close()
 
@@ -236,9 +273,9 @@ class MoodSystem:
         db = SessionLocal()
         try:
             state = self._get_or_create_state(db)
-            mood = MoodState(state.current_mood)
+            mood, strength, confidence, interaction = self._effective(state)
             base_modifiers = MOOD_TRAIT_MODIFIERS[mood]
-            trait_modifiers = {t: v * state.mood_intensity for t, v in base_modifiers.items()}
+            trait_modifiers = {t: v * strength for t, v in base_modifiers.items()}
             history_size = (
                 db.query(MoodHistoryEntry)
                 .filter(MoodHistoryEntry.user_id == self.user_id)
@@ -248,10 +285,10 @@ class MoodSystem:
 
             return {
                 "current_mood": mood.value,
-                "intensity": round(state.mood_intensity, 2),
-                "confidence": round(state.confidence, 2),
+                "intensity": round(strength, 2),
+                "confidence": round(confidence, 2),
                 "trait_modifiers": trait_modifiers,
-                "last_interaction": state.last_interaction_type,
+                "last_interaction": interaction,
                 "interaction_count": recent_count,
                 "history_size": history_size,
                 "last_update": state.updated_at.isoformat() if state.updated_at else None,
@@ -299,6 +336,7 @@ class MoodSystem:
         db = SessionLocal()
         try:
             state = self._get_or_create_state(db)
+            state.last_session_id = None
             state.current_mood = DEFAULT_MOOD.value
             state.mood_intensity = DEFAULT_INTENSITY
             state.confidence = DEFAULT_CONFIDENCE

@@ -113,6 +113,17 @@ export async function* parseSSEStream(reader, options = {}) {
   }
 }
 
+function newTurnId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  // Local HTTP installations may only expose getRandomValues.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  return Array.from(bytes, (b, i) =>
+    ([4, 6, 8, 10].includes(i) ? '-' : '') + b.toString(16).padStart(2, '0')
+  ).join('');
+}
+
 /**
  * Executes a streaming chat request with automatic token refresh,
  * chunk-safe SSE parsing, and proper error propagation.
@@ -131,7 +142,10 @@ export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
   const response = await sessionFetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(bodyPayload),
+    // Build once before sessionFetch so token renewal reuses the turn ID.
+    body: JSON.stringify(endpoint === '/api/chat/stream'
+      ? { ...bodyPayload, turn_id: bodyPayload.turn_id ?? newTurnId() }
+      : bodyPayload),
     signal
   });
 
@@ -148,6 +162,7 @@ export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
 
   const reader = response.body.getReader();
 
+  let completed = false;
   for await (const event of parseSSEStream(reader, { signal, onComment: () => onActivity?.() })) {
     onActivity?.();
 
@@ -158,8 +173,12 @@ export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
       throw new Error(errMsg);
     }
 
+    if (event.type === 'done') completed = true;
     if (onEvent) {
       await onEvent(event);
     }
+  }
+  if (endpoint === '/api/chat/stream' && !completed && !signal?.aborted) {
+    throw new Error('Der Abschluss der Antwort konnte nicht bestätigt werden.');
   }
 }
