@@ -3,6 +3,8 @@ import re
 
 
 CUE_HINTS = {
+    "reported_emotion": "Ordne das Gefühl der beschriebenen Person zu. Lass die Stimmung des Nutzers offen.",
+    "assistant_feelings": "Erkläre den Antwortstil ohne eigenes emotionales Erleben zu behaupten.",
     "mail_hint": "Frage nach der gemeinten Nachricht. Behaupte keinen Postfachzugriff.",
     "ambiguous_feedback": "Halte die Bedeutung offen. Unterstelle weder Lob noch Ironie.",
     "build_feedback": "Greife den gemeldeten Buildfehler auf. Unterstelle weder Lob noch eine Ursache.",
@@ -11,6 +13,36 @@ CUE_HINTS = {
 }
 MAIL_REPLY = "Ich kann hier kein Postfach abrufen. Welche Nachricht meinst du?"
 MAIL_FOLLOWUP = "Ich kann das Postfach hier nicht öffnen. Du kannst mir den relevanten Ausschnitt zeigen."
+_FEELING = r"(?:wütend|traurig|glücklich|sauer|genervt|frustriert|enttäuscht|gestresst|verzweifelt)"
+_REPORT = r"(?:sagt|sagte|meint|meinte|schreibt|schrieb)(?: zu mir)?[:,]? "
+_REPORTED = re.compile(
+    rf"(?:(?P<direct>er|sie) {_REPORT}[„“«»\"'](?:(?P<nested>er|sie) {_REPORT}[‚‘'„\"])?ich bin "
+    rf"|(?:(?:er|sie) {_REPORT})?(?P<subject>er|sie) (?:sei|ist) "
+    rf"|(?:er|sie) {_REPORT}dass (?P<subordinate>er|sie) )"
+    rf"(?:gerade |sehr |echt )*(?P<feeling>{_FEELING})"
+    r"(?(subordinate) (?:sei|ist))"
+    r"(?(direct)[.!…]*(?(nested)[‘’'“”\"])[.!…]*[“”\"'»«])"
+    r"[.!…,]*(?: (?:und |aber )?ich (?P<own>auch|nicht)[.!…]*)?", re.I
+)
+_SELF_QUESTION = re.compile(
+    rf"(?:(?:bist du|du bist|fühlst du dich|du fühlst dich) "
+    rf"(?:doch |bestimmt |gerade |jetzt |wirklich |auch |etwas )*{_FEELING}"
+    r"|(?:fühlst|empfindest) du (?:freude|wut|trauer|angst|etwas)"
+    r"|hast du (?:eigene |echte )?gefühle|wie fühlst du dich(?: gerade)?)"
+    r"(?:,? oder)?[?!. ]*", re.I
+)
+_STYLE_QUESTION = re.compile(
+    r"(?:welche stimmung zeigt dein system(?: gerade)?|wie ist deine (?:aktuelle )?stimmung)[?!. ]*", re.I
+)
+
+
+def reported_agreement(message: str) -> str | None:
+    match = _REPORTED.fullmatch(" ".join(message.split()))
+    if match and (match["own"] or "").lower() == "auch":
+        return "Ich bin " + match["feeling"]
+    return None
+
+
 _EMOJI = "😂😄😉🤣😅😊🤭😆📬📩📨✉️"
 _CHECK = r"(?:bitte )?(?:schau(?:e)?|guck|sieh) (?:bitte |mal |kurz |doch )*nach"
 _MAIL = re.compile(
@@ -76,6 +108,11 @@ def _build_feedback(text: str, history) -> str | None:
 def short_cue(message: str, history=None) -> str | None:
     # Match the original turn, without stripping quoted examples or task payloads.
     text = " ".join(message.split())
+    report = _REPORTED.fullmatch(text)
+    if report and (report["own"] or "").lower() != "auch":
+        return "reported_emotion"
+    if _SELF_QUESTION.fullmatch(text) or _STYLE_QUESTION.fullmatch(text):
+        return "assistant_feelings"
     if _PAUSE.fullmatch(text):
         return "request_pause"
     if _RESERVATION.fullmatch(text) or _UNDERSTATEMENT.fullmatch(text):
@@ -99,6 +136,20 @@ def needs_cue_context(message: str) -> bool:
 
 
 def cue_reply(kind: str, message: str, history=None) -> str:
+    text = " ".join(message.split())
+    if kind == "reported_emotion":
+        match = _REPORTED.fullmatch(text)
+        feeling = match["feeling"].lower()
+        if match["own"]:
+            return f"Du sagst, dass du selbst nicht {feeling} bist. Wie möchtest du darauf reagieren?"
+        subject = match["nested"] or match["direct"] or match["subject"] or match["subordinate"]
+        if match["direct"]:
+            return f"{subject.capitalize()} sagt im Zitat, dass {subject.lower()} {feeling} ist. Möchtest du Hilfe bei einer Antwort?"
+        return f"Du berichtest, dass {subject.lower()} {feeling} ist. Wie möchtest du darauf reagieren?"
+    if kind == "assistant_feelings":
+        if _STYLE_QUESTION.fullmatch(text):
+            return "Für diese Antwort ist der Stil neutral. Die Stimmungsanzeige beschreibt meinen Antwortstil."
+        return "Ich habe keine eigenen Gefühle. Ich kann aber zum Beispiel ruhig oder mitfühlend antworten."
     if kind == "request_pause":
         return "Alles klar, ich lasse dich in Ruhe."
     if kind == "qualified_feedback":

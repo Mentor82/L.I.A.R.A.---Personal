@@ -7,7 +7,7 @@ import pytest
 from tests import test_chat_stream_e2e as stream_fixtures
 from api.routers import chat_streaming as router
 from services.chat_stream.generator_stage import stream_ollama_response
-from services.linep_provider import LinepUnavailableError
+from services.linep_provider import LinepOutputLimitError, LinepUnavailableError
 
 
 def decode(lines):
@@ -87,13 +87,15 @@ async def test_authenticated_cluster_failure_is_error_without_done(stream_enviro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, "transport", "tool"])
+@pytest.mark.parametrize("failure", [None, "transport", "tool", "length"])
 async def test_guest_cluster_sse(failure):
     requests = []
 
     async def stream(*args, **kwargs):
         requests.append(deepcopy((args, kwargs)))
         yield "thinking", "Überlegen"
+        if failure == "length":
+            raise LinepOutputLimitError("private diagnostic")
         if failure == "transport":
             raise LinepUnavailableError("private diagnostic")
         if failure == "tool":
@@ -115,6 +117,8 @@ async def test_guest_cluster_sse(failure):
     assert args[0] == "task:fast"
     assert [m["role"] for m in args[1]] == ["system", "user"]
     assert args[1][-1]["content"] == "Hallo"
+    if failure == "length":
+        assert "Ausgabelimit" in events[-1]["error"]
     assert args[2:] == (300, 0.7)
     assert kwargs["tools"] is None
     assert sum(e["type"] == "done" for e in events) == (0 if failure else 1)
@@ -192,12 +196,16 @@ def test_nonstream_cluster_failure_has_no_http_fallback():
 
 
 @pytest.mark.asyncio
-async def test_successful_tool_with_no_final_answer_is_not_chat_success(stream_environment):
+@pytest.mark.parametrize("limited", [False, True])
+async def test_successful_tool_with_incomplete_final_answer(stream_environment, limited):
     async def stream(model, messages, *args, **kwargs):
         if messages[-1]["role"] != "tool":
             yield "content", "Ich prüfe das."
             yield "tool_call", json.dumps({"function": {"name": "get_current_time", "arguments": {}}})
         else:
+            if limited:
+                yield "content", "Schau auf die Status-Seite deines Host"
+                raise LinepOutputLimitError("private diagnostic")
             yield "content", "  "
 
     provider = MagicMock()
@@ -210,7 +218,10 @@ async def test_successful_tool_with_no_final_answer_is_not_chat_success(stream_e
         events = decode([line async for line in stream_ollama_response(
             "Wie spät ist es?", user_id=1, session_lock=stream_environment.mock_lock)])
     assert [e["items"][-1]["status"] for e in events if e["type"] == "agent_steps"] == ["running", "done"]
-    assert events[-1]["error"]["error_type"] == "empty_response"
+    executor.execute.assert_awaited_once()
+    assert events[-1]["error"]["error_type"] == ("length" if limited else "empty_response")
+    if limited:
+        assert "Fortsetzung" in events[-1]["error"]["message"]
     assert not any(e["type"] == "done" for e in events)
     update.assert_not_called()
 

@@ -19,7 +19,7 @@ from core.mirko_logger import get_mirko_logger, should_log_for_user
 from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
 from services.config_service import get_config_service
 from services.factcheck_splitter import FactCheckBlockExtractor, parse_factcheck_items
-from services.linep_provider import get_linep_provider, linep_enabled, LinepUnavailableError
+from services.linep_provider import get_linep_provider, linep_enabled, LinepOutputLimitError, LinepUnavailableError
 from services.cluster_info import cluster_configured
 from services.ollama_capabilities import model_supports_tools, get_model_num_predict
 from services.task_splitter import TaskBlockExtractor, parse_task_items
@@ -536,7 +536,7 @@ async def stream_ollama_response(
                                         yield _answer_error("provider_error")
                                         return
                                     if chunk.get("done", False):
-                                        if chunk.get("done_reason") == "length":
+                                        if chunk.get("done_reason") in ("length", "max_tokens"):
                                             yield _answer_error("length")
                                             return
                                         completed = True
@@ -711,6 +711,8 @@ async def stream_ollama_response(
     except httpx_mod.ConnectError:
         yield f"data: {json.dumps({'type': 'error', 'error': {'error_type': 'connection_error', 'message': 'Kann nicht mit Ollama verbinden', 'timestamp': datetime.now().isoformat(), 'recoverable': True, 'suggestion': 'Prüfe ob Ollama läuft: systemctl status ollama'}})}\n\n"
 
+    except LinepOutputLimitError:
+        yield _answer_error("length")
     except LinepUnavailableError as e:
         logger.error(f"LiNeP transport failed mid-stream: {e}")
         yield f"data: {json.dumps({'type': 'error', 'error': {'error_type': 'linep_error', 'message': 'Die KI-Anfrage konnte über LiNeP nicht abgeschlossen werden.', 'timestamp': datetime.now().isoformat(), 'recoverable': True, 'suggestion': 'Bitte erneut versuchen.'}})}\n\n"

@@ -57,6 +57,8 @@ test('short cues stay distinct in preview and history', () => {
   assert.equal(interactionLabel('build_feedback'), 'Rückmeldung zum Buildfehler');
   for (const [signal, label] of [
     ['mail_hint', 'Hinweis auf Post'], ['ambiguous_feedback', 'Mehrdeutige Rückmeldung'],
+    ['reported_emotion', 'Gefühl einer anderen Person'],
+    ['assistant_feelings', 'Frage zu LIARAs Gefühlen oder Antwortstil'],
     ['request_pause', 'Gesprächspause gewünscht'], ['qualified_feedback', 'Zurückhaltende Bewertung'],
   ]) {
     assert.equal(formatSentiment({ category: 'neutral', signal, score: 0 }).categoryText, label);

@@ -10,7 +10,7 @@ from typing import Dict
 from datetime import datetime
 import re
 
-from liara_engine.nlp.short_cues import CUE_HINTS, short_cue
+from liara_engine.nlp.short_cues import CUE_HINTS, reported_agreement, short_cue
 
 
 class SentimentCategory(str, Enum):
@@ -44,6 +44,8 @@ def speaker_text(text: str) -> str:
     text = text.strip()
     if _PAYLOAD.match(text):
         return ""
+    if agreement := reported_agreement(text):
+        return agreement
     text = _QUOTED.sub(" ", text)
     text = re.sub(r"(?m)^\s*>[^\n]*", " ", text)
     text = re.sub(r"\b(?:kein(?:e[nrms]?)?|ohne)\s+(?:zeit)?druck\b", " ", text, flags=re.I)

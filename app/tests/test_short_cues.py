@@ -151,3 +151,49 @@ def test_scoped_evaluation_stays_with_the_subject(message):
 ])
 def test_leave_other_requests_and_explicit_emotions_alone(message):
     assert local_reply(message, history=[FAILED]) is None
+
+
+@pytest.mark.parametrize("message", [
+    'Er sagte: "Ich bin wütend."', "Sie sagt, er sei wütend.", "Er meinte, dass sie wütend sei.",
+    "Er sagte: „Sie sagte: ‚Ich bin wütend.‘“", "Er ist wütend, ich nicht.",
+])
+def test_reported_affect_is_not_assigned_to_user(message):
+    reply = local_reply(message)
+    assert reply.intent == "reported_emotion"
+    assert "wütend" in reply.text and "du gerade wütend" not in reply.text
+    assert get_sentiment_analyzer().analyze_sentiment(message)["category"] == "neutral"
+
+
+def test_nested_quote_uses_innermost_speaker():
+    reply = local_reply("Er sagte: „Sie sagte: ‚Ich bin wütend.‘“")
+    assert reply.text.startswith("Sie sagt im Zitat, dass sie wütend ist.")
+
+
+def test_explicit_agreement_preserves_own_emotion():
+    message = "Er sagte: „Ich bin wütend.“ Und ich auch."
+    assert local_reply(message) is None
+    analyze = get_sentiment_analyzer().analyze_sentiment
+    assert analyze(message)["score"] == analyze("Ich bin wütend")["score"] < 0
+
+
+@pytest.mark.parametrize("message", [
+    "Bist du traurig?", "Fühlst du Freude?", "Du bist doch bestimmt traurig, oder?",
+])
+def test_feelings_question_has_consistent_self_description(message):
+    reply = local_reply(message)
+    assert reply.intent == "assistant_feelings"
+    assert "keine eigenen Gefühle" in reply.text and "macht mich" not in reply.text
+
+
+def test_system_style_question_describes_response_style():
+    assert "Antwortstil" in local_reply("Welche Stimmung zeigt dein System?").text
+
+
+@pytest.mark.parametrize("message", [
+    "Ich bin wütend.", "Er sagte: „Ich bin wütend.“ Was soll ich ihm antworten?",
+    "Er sagte: „Ich bin wütend.“ Ich bin traurig.", "Notiz: Bist du traurig?",
+    "Analysiere den Satz „Bist du traurig?“", "Spiele eine Rolle. Du bist traurig.",
+    "Bist du traurig? Erklär mir auch die Aufgabe.", "Aufgabe: Er sagte: „Ich bin wütend.“",
+])
+def test_other_requests_keep_their_own_route(message):
+    assert local_reply(message) is None

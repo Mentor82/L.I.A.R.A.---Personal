@@ -44,6 +44,8 @@ class InteractionType(str, Enum):
     REQUEST_CALM = "request_calm"
     REQUEST_PAUSE = "request_pause"
     BUILD_FEEDBACK = "build_feedback"
+    REPORTED_EMOTION = "reported_emotion"
+    ASSISTANT_FEELINGS = "assistant_feelings"
     QUALIFIED_FEEDBACK = "qualified_feedback"
     REQUEST_FACTUAL = "request_factual"
     NEUTRAL = "neutral"
@@ -79,6 +81,8 @@ INTERACTION_MOOD_MAP = {
     InteractionType.REQUEST_CALM: MoodState.CALM,
     InteractionType.REQUEST_PAUSE: MoodState.CALM,
     InteractionType.BUILD_FEEDBACK: MoodState.FOCUSED,
+    InteractionType.REPORTED_EMOTION: MoodState.NEUTRAL,
+    InteractionType.ASSISTANT_FEELINGS: MoodState.NEUTRAL,
     InteractionType.QUALIFIED_FEEDBACK: MoodState.NEUTRAL,
     InteractionType.REQUEST_FACTUAL: MoodState.FOCUSED,
     InteractionType.TASK_COMPLETED: MoodState.ENERGETIC,

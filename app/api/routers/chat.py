@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
+from services.linep_provider import LinepOutputLimitError
 from services.chat_model_info import (
     estimate_ram_needed,
     recommended_for_system,
@@ -41,6 +42,7 @@ from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
 from services.prompt_builder import build_temporal_context, build_personality_and_instructions_block, build_diagram_instructions, build_safety_dimensioning_instructions, build_no_fabrication_instructions, build_consent_required_instructions
 from services.chat_persistence import persist_chat_turn
+from services.chat_stream.generator_helpers import OUTPUT_LIMIT_MESSAGE
 from services.chat_stream.lock_guard import reserve_chat_turn
 from services.chat_stream.persistence_stage import DuplicateTurn, persist_local_turn
 from services.hailo_rpi5_client import get_rpi5_client, RPi5Status
@@ -890,6 +892,8 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             mood=new_mood.value
         )
         
+    except LinepOutputLimitError as exc:
+        raise HTTPException(status_code=502, detail=OUTPUT_LIMIT_MESSAGE) from exc
     except ImportError:
         # Fallback: Direkter Ollama-Call
         if cluster_configured():

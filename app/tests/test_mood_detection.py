@@ -11,8 +11,8 @@ from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer
 
 @pytest.mark.parametrize("message,category,interaction,target", [
     ("Ich bin traurig 😅, lass uns trotzdem den Plan fertigstellen.", "very_negative", "stressed_user", "supportive"),
-    ("Er sagte: „Ich bin wütend.“", "neutral", "neutral", "neutral"),
-    ("Du bist doch bestimmt traurig, oder?", "neutral", "neutral", "neutral"),
+    ("Er sagte: „Ich bin wütend.“", "neutral", "reported_emotion", "neutral"),
+    ("Du bist doch bestimmt traurig, oder?", "neutral", "assistant_feelings", "neutral"),
     ("Nicht, dass ich begeistert wäre", "neutral", "qualified_feedback", "neutral"),
     ("Das hast du ja großartig hinbekommen 🙄", "neutral", "neutral", "neutral"),
     ("Super! 🤦🏻‍♂️ Der Server ist wieder ausgefallen.", "neutral", "work_focused", "focused"),
@@ -61,7 +61,7 @@ def test_response_tone(message, category, interaction, target):
     assert kind.value == interaction
     planned = mood.MoodSystem.response_snapshot({"mood": "calm"}, kind)
     assert planned["mood"] == target
-    if interaction in ("request_pause", "qualified_feedback"):
+    if interaction in ("request_pause", "qualified_feedback", "reported_emotion", "assistant_feelings"):
         assert analysis["signal"] == interaction
         assert planned["modifier"] == get_sentiment_analyzer().get_response_modifier(analysis)
     else:

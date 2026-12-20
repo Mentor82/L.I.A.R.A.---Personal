@@ -125,12 +125,18 @@ def web_search_events(web_search_intent, web_search_type, web_search_data, web_s
             yield f"data: {json.dumps({'type': 'web_results', 'results': web_search_data, 'search_type': web_search_type, 'risk_score': web_search_risk_score or 0})}\n\n"
 
 
+OUTPUT_LIMIT_MESSAGE = (
+    "Die Antwort wurde am Ausgabelimit abgeschnitten. Bitte prüfe bereits ausgeführte Aktionen "
+    "und frage bei Bedarf nach einer kurzen Fortsetzung."
+)
+
+
 def _answer_error(reason):
     messages = {
         "duplicate_turn": "Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu.",
         "persistence": "Die Antwort konnte nicht gespeichert werden.",
         "empty_response": "Keine abschließende Antwort erhalten. Bereits ausgeführte Aktionen bitte prüfen.",
-        "length": "Die Antwort wurde am Ausgabelimit abgeschnitten.",
+        "length": OUTPUT_LIMIT_MESSAGE,
         "missing_terminal": "Der Abschluss der Antwort konnte nicht bestätigt werden.",
         "provider_error": "Der Modelldienst hat einen Fehler gemeldet.",
     }

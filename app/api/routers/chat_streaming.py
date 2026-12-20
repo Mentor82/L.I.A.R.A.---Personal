@@ -44,7 +44,7 @@ from services.ollama_capabilities import get_model_num_predict
 from services.redis_service import get_redis_service
 from services.thinking_splitter import ThinkingSplitter
 from services.cluster_info import cluster_configured
-from services.linep_provider import get_linep_provider, LinepUnavailableError
+from services.linep_provider import get_linep_provider, LinepOutputLimitError, LinepUnavailableError
 from services.user_preferences_service import get_user_preferences
 
 # Modular Chat Stream Stages (Issue #23)
@@ -438,6 +438,8 @@ Bei Fragen zu Features erkläre, dass erweiterte Funktionen nur für registriert
                 try:
                     chunk = json.loads(line)
                     if chunk.get('done'):
+                        if chunk.get("done_reason") in ("length", "max_tokens"):
+                            raise LinepOutputLimitError("Ollama output limit reached")
                         leftover_thinking, leftover_content = guest_thinking_splitter.flush()
                         if leftover_thinking:
                             yield f"data: {json.dumps({'type': 'thinking', 'text': leftover_thinking})}\n\n"
@@ -460,6 +462,9 @@ Bei Fragen zu Features erkläre, dass erweiterte Funktionen nur für registriert
                 except json.JSONDecodeError:
                     continue
 
+    except LinepOutputLimitError:
+        error = "Die Antwort wurde am Ausgabelimit abgeschnitten. Du kannst nach einer kurzen Fortsetzung fragen."
+        yield f"data: {json.dumps({'type': 'error', 'error': error})}\n\n"
     except LinepUnavailableError:
         yield f"data: {json.dumps({'type': 'error', 'error': 'Die KI-Anfrage konnte über den Cluster nicht abgeschlossen werden.'})}\n\n"
     except requests.Timeout:

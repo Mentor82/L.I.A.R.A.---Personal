@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("linep", reason="optional LiNeP SDK required for envelope contract tests")
 from linep.v0_2.constants import EventType, RuntimeProfile
 
-from services.linep_provider import LinepChatProvider, LinepUnavailableError
+from services.linep_provider import LinepChatProvider, LinepOutputLimitError, LinepUnavailableError
 
 
 CALL = {"id": "call-1", "function": {"name": "weather", "arguments": {"city": "Dresden"}}}
@@ -184,3 +184,33 @@ async def test_stream_rejects_invalid_tool_payload():
         with pytest.raises(LinepUnavailableError, match="tool-call"):
             _ = [item async for item in provider.chat_stream("task:tool", MESSAGES)]
     assert transport.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["length", "max_tokens", "legacy", "cancelled", "invalid"])
+async def test_terminal_metadata_prevents_partial_success(reason):
+    terminal = event(EventType.COMPLETED, json.dumps({"done_reason": reason, "eval_count": 8}))
+    if reason == "legacy":
+        terminal.finish_reason = "length"
+        terminal.payload = ""
+    if reason == "invalid":
+        terminal.payload = "{"
+    expected = LinepUnavailableError if reason in ("cancelled", "invalid") else LinepOutputLimitError
+    for streaming in (True, False):
+        provider, transport = provider_with([
+            event(EventType.CONTENT_DELTA, "Teilantwort"), event(EventType.TOOL_CALL, json.dumps(CALL)), terminal])
+        with patch.object(provider, "_connect_sync", return_value=transport), pytest.raises(expected):
+            if streaming:
+                _ = [item async for item in provider.chat_stream("task:tool", MESSAGES, tools=TOOLS)]
+            else:
+                provider.chat_message_sync("task:tool", MESSAGES, tools=TOOLS)
+        assert transport.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["OK", "🙂", "- eins\n- zwei", "```py\nprint(42)\n```"])
+async def test_stop_does_not_require_final_punctuation(answer):
+    provider, transport = provider_with([
+        event(EventType.CONTENT_DELTA, answer), event(EventType.COMPLETED, '{"done_reason":"stop"}')])
+    with patch.object(provider, "_connect_sync", return_value=transport):
+        assert [item async for item in provider.chat_stream("task:tool", MESSAGES)] == [("content", answer)]

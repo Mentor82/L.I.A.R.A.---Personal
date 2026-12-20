@@ -169,7 +169,8 @@ export const SENTIMENT_COLORS = {
 
 const signalLabels = {
   unclear_emoji: 'Bezug unklar',
-  ...Object.fromEntries(['not_addressed', 'mail_hint', 'ambiguous_feedback', 'request_pause', 'qualified_feedback']
+  ...Object.fromEntries(['not_addressed', 'mail_hint', 'ambiguous_feedback', 'request_pause', 'qualified_feedback',
+    'reported_emotion', 'assistant_feelings']
     .map(key => [key, interactionLabel(key)])),
 };
 

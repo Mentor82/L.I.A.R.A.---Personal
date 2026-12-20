@@ -76,6 +76,8 @@ def test_no_canned_reply_for_other_intents(message):
 @pytest.mark.parametrize("message,expected,kind,fragment", [
     ("Das hast du ja großartig hinbekommen", "focused", "build_feedback", "Build ist fehlgeschlagen"),
     ("Das hast du ja großartig hinbekommen 🙄", "focused", "build_feedback", "Build ist fehlgeschlagen"),
+    ("Er sagte: „Ich bin wütend.“", "neutral", "reported_emotion", "dass er wütend"),
+    ("Du bist doch bestimmt traurig, oder?", "neutral", "assistant_feelings", "keine eigenen Gefühle"),
     ("Ich möchte jetzt Ruhe, keine Witze.", "calm", "request_pause", "lasse dich in Ruhe"),
     ("Das ist nicht schlecht", "neutral", "qualified_feedback", "gefällt dir daran"),
     ("Nicht, dass ich begeistert wäre", "neutral", "qualified_feedback", "daran ändern"),

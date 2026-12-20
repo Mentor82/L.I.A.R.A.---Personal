@@ -65,6 +65,32 @@ class LinepUnavailableError(Exception):
     """Raised when the LiNeP transport fails or the runtime reports a failure mid-stream."""
 
 
+class LinepOutputLimitError(LinepUnavailableError):
+    """The provider stopped generation at its output limit."""
+
+
+def _check_completion(event, budget: int) -> None:
+    # v0.2 COMPLETED carries optional provider metadata in the JSON payload.
+    # Older transports send an empty payload or expose finish_reason directly.
+    payload = getattr(event, "payload", None)
+    try:
+        meta = json.loads(payload) if payload else {}
+    except (ValueError, TypeError) as exc:
+        raise LinepUnavailableError("Invalid LiNeP completion metadata") from exc
+    if not isinstance(meta, dict):
+        raise LinepUnavailableError("Invalid LiNeP completion metadata")
+    for key in ("done_reason", "finish_reason"):
+        for reason in (meta.get(key), getattr(event, key, None)):
+            if reason in ("length", "max_tokens"):
+                counts = [n if type(n) is int else None for n in
+                          (meta.get("eval_count"), meta.get("prompt_eval_count"))]
+                logger.warning("LiNeP reason=%s eval_count=%s prompt_eval_count=%s max_tokens=%s",
+                               reason, *counts, budget)
+                raise LinepOutputLimitError("LiNeP output limit reached")
+            if reason in ("cancelled", "canceled", "failed", "error"):
+                raise LinepUnavailableError("LiNeP generation interrupted")
+
+
 def _import_linep():
     """The `linep` package is not a normal requirements.txt dependency (not
     on public PyPI, only needed at all when LINEP_ENABLED=true - see
@@ -302,6 +328,7 @@ class LinepChatProvider:
                     elif event.event_type == EventType.TOOL_CALL:
                         tool_calls.append(self._parse_tool_call(event.payload))
                     elif event.event_type == EventType.COMPLETED:
+                        _check_completion(event, max_tokens)
                         completed = True
                         break
                     elif event.event_type in (EventType.FAILED, EventType.CANCELLED, EventType.ERROR):
@@ -383,8 +410,7 @@ class LinepChatProvider:
                             self._parse_tool_call(event.payload)
                             loop.call_soon_threadsafe(queue.put_nowait, (("tool_call", event.payload), None))
                         elif event.event_type == EventType.COMPLETED:
-                            if getattr(event, "finish_reason", None) == "length":
-                                raise LinepUnavailableError("LiNeP output limit reached")
+                            _check_completion(event, num_predict)
                             completed = True
                             break
                         elif event.event_type in (EventType.FAILED, EventType.CANCELLED, EventType.ERROR):
