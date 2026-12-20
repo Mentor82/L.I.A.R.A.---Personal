@@ -50,8 +50,8 @@ def persist_user_turn_under_lock(
             'model': model,
             'mood': mood_snapshot.get("mood", "neutral")
         })
-        db.commit()
         user_message_id = result.scalar()
+        db.commit()
 
         db.execute(text("""
             UPDATE chat_sessions 
@@ -63,43 +63,7 @@ def persist_user_turn_under_lock(
         logger.info(f"Persisted user message {user_message_id} in session {session_id}")
 
         if memory_enabled and user_message_id:
-            try:
-                store_message_with_concepts(
-                    user_id=user_id,
-                    message_id=user_message_id,
-                    content=message,
-                    role='user',
-                    timestamp=datetime.now(timezone.utc),
-                    session_id=session_id
-                )
-            except Exception as e:
-                logger.error(f"Concept extraction failed: {e}")
-
-            def store_memory_async(u_id, m_id, s_id, c_mood, e_level):
-                db_async = SessionLocal()
-                try:
-                    store_in_4d_memory(
-                        db=db_async,
-                        user_id=u_id,
-                        content_type='message',
-                        content_id=m_id,
-                        content_text=message,
-                        session_id=s_id,
-                        mood=c_mood,
-                        energy_level=e_level,
-                        additional_context={'model': model}
-                    )
-                except Exception as ex:
-                    logger.error(f"4D Memory async storage failed: {ex}")
-                finally:
-                    db_async.close()
-
-            threading.Thread(
-                target=store_memory_async,
-                args=(user_id, user_message_id, session_id, mood_snapshot.get("mood", "neutral"), mood_snapshot.get("intensity", 1.0)),
-                daemon=True
-            ).start()
-
+            _remember_user(user_id, session_id, user_message_id, message, model, mood_snapshot)
         return user_message_id
     except Exception as e:
         logger.error(f"Failed to persist user turn in session {session_id}: {e}")
@@ -214,8 +178,8 @@ def persist_assistant_turn(
                 'mood': mood_snapshot.get("mood", "neutral"),
                 'thinking': full_thinking_text or None
             })
-        db.commit()
         assistant_message_id = insert_result.scalar()
+        db.commit()
 
         db.execute(text("""
             UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = :session_id
@@ -223,37 +187,125 @@ def persist_assistant_turn(
         db.commit()
 
         if memory_enabled and assistant_message_id:
-            try:
-                store_message_with_concepts(
-                    user_id=user_id,
-                    message_id=assistant_message_id,
-                    content=full_response_text,
-                    role='assistant',
-                    timestamp=datetime.now(timezone.utc),
-                    session_id=session_id
-                )
-            except Exception as e:
-                logger.error(f"Assistant concept storage failed: {e}")
-
-            if user_message_id:
-                try:
-                    get_neo4j_service().create_relationship(
-                        source_type='Message', source_id=user_message_id,
-                        target_type='Message', target_id=assistant_message_id,
-                        relation_type='RESULTED_IN', user_id=user_id,
-                        properties={
-                            'personality': personality,
-                            'mood': mood_snapshot.get("mood", "neutral"),
-                            'model': model,
-                            'used_tools': used_tools,
-                            'interrupted': interrupted,
-                        }
-                    )
-                except Exception as e:
-                    logger.error(f"RESULTED_IN relationship failed: {e}")
+            _remember_assistant(user_id, session_id, user_message_id, assistant_message_id, full_response_text, model, mood_snapshot, personality, used_tools, interrupted)
         return assistant_message_id
     except Exception as e:
         logger.error(f"Assistant message persistence failed: {e}")
         return None
     finally:
         db.close()
+
+
+def _remember_user(user_id, session_id, user_message_id, message, model, mood_snapshot):
+    try:
+        store_message_with_concepts(
+            user_id=user_id,
+            message_id=user_message_id,
+            content=message,
+            role='user',
+            timestamp=datetime.now(timezone.utc),
+            session_id=session_id
+        )
+    except Exception as e:
+        logger.error(f"Concept extraction failed: {e}")
+
+    def store_memory_async(u_id, m_id, s_id, c_mood, e_level):
+        db_async = SessionLocal()
+        try:
+            store_in_4d_memory(
+                db=db_async,
+                user_id=u_id,
+                content_type='message',
+                content_id=m_id,
+                content_text=message,
+                session_id=s_id,
+                mood=c_mood,
+                energy_level=e_level,
+                additional_context={'model': model}
+            )
+        except Exception as ex:
+            logger.error(f"4D Memory async storage failed: {ex}")
+        finally:
+            db_async.close()
+
+    threading.Thread(
+        target=store_memory_async,
+        args=(user_id, user_message_id, session_id, mood_snapshot.get("mood", "neutral"), mood_snapshot.get("intensity", 1.0)),
+        daemon=True
+    ).start()
+
+
+def _remember_assistant(user_id, session_id, user_message_id, assistant_message_id, full_response_text, model, mood_snapshot, personality, used_tools, interrupted):
+    try:
+        store_message_with_concepts(
+            user_id=user_id,
+            message_id=assistant_message_id,
+            content=full_response_text,
+            role='assistant',
+            timestamp=datetime.now(timezone.utc),
+            session_id=session_id
+        )
+    except Exception as e:
+        logger.error(f"Assistant concept storage failed: {e}")
+
+    if user_message_id:
+        try:
+            get_neo4j_service().create_relationship(
+                source_type='Message', source_id=user_message_id,
+                target_type='Message', target_id=assistant_message_id,
+                relation_type='RESULTED_IN', user_id=user_id,
+                properties={
+                    'personality': personality,
+                    'mood': mood_snapshot.get("mood", "neutral"),
+                    'model': model,
+                    'used_tools': used_tools,
+                    'interrupted': interrupted,
+                }
+            )
+        except Exception as e:
+            logger.error(f"RESULTED_IN relationship failed: {e}")
+
+
+class DuplicateTurn(Exception):
+    """Another writer already committed this turn."""
+
+
+def persist_local_turn(mood_system, interaction, intensity, turn_key, message, answer,
+                       *, user_message_id=None, memory_enabled=False, personality=None):
+    """Record a keyed local response atomically across both chat transports."""
+    user_id, session_id = mood_system.user_id, mood_system.session_id
+    inserted_user = user_message_id is None
+    with SessionLocal() as db, db.begin():
+        owner = db.execute(text(
+            "SELECT id FROM chat_sessions WHERE id=:sid AND user_id=:uid"
+        ), {"sid": session_id, "uid": user_id}).first()
+        if owner is None:
+            raise LookupError("Chat session not found")
+        target, applied = mood_system.stage_mood(db, interaction, intensity, turn_key)
+        if not applied:
+            raise DuplicateTurn(turn_key)
+
+        def insert(role, content):
+            return db.execute(text("""
+                INSERT INTO chat_messages (user_id, session_id, role, content, model, mood, timestamp)
+                VALUES (:uid, :sid, :role, :content, 'local', :mood, CURRENT_TIMESTAMP)
+                RETURNING id
+            """), dict(uid=user_id, sid=session_id, role=role, content=content, mood=target.value)).scalar_one()
+
+        if inserted_user:
+            user_message_id = insert("user", message)
+        assistant_id = insert("assistant", answer)
+        db.execute(text("UPDATE chat_sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=:sid"),
+                   {"sid": session_id})
+
+    mood_system.last_update_applied = True
+    if memory_enabled:
+        snapshot = {"mood": target.value, "intensity": intensity}
+        try:
+            if inserted_user:
+                _remember_user(user_id, session_id, user_message_id, message, "local", snapshot)
+            _remember_assistant(user_id, session_id, user_message_id, assistant_id, answer,
+                                "local", snapshot, personality, False, False)
+        except Exception:
+            logger.exception("Memory processing failed after committed local turn")
+    return assistant_id, target

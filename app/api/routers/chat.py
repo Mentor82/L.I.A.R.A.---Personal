@@ -40,6 +40,8 @@ from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
 from services.prompt_builder import build_temporal_context, build_personality_and_instructions_block, build_diagram_instructions, build_safety_dimensioning_instructions, build_no_fabrication_instructions, build_consent_required_instructions
 from services.chat_persistence import persist_chat_turn
+from services.chat_stream.lock_guard import reserve_chat_turn
+from services.chat_stream.persistence_stage import DuplicateTurn, persist_local_turn
 from services.hailo_rpi5_client import get_rpi5_client, RPi5Status
 from services.accelerators import hailo_enabled
 from services.cluster_info import cluster_configured
@@ -134,7 +136,7 @@ Freundlich, wissbegierig und hilfsbereit – ich wachse mit jedem Gespräch.
 Ich unterstütze dich gerne bei deinen Aufgaben und Fragen!"""
 
 
-async def _execute_tool_call_if_needed(response_text: str, user_id: int) -> tuple[str, Optional[Dict]]:
+async def _execute_tool_call_if_needed(response_text: str, user_id: int, user_message: str) -> tuple[str, Optional[Dict]]:
     """
     Prüft ob Response einen Tool-Call enthält und führt ihn aus.
 
@@ -155,7 +157,7 @@ async def _execute_tool_call_if_needed(response_text: str, user_id: int) -> tupl
     # Führe Tool aus - ToolExecutor verwaltet seine eigenen, kurzlebigen
     # DB-Sessions selbst (issue #13 item 6), braucht keine von hier.
     tool_executor = get_tool_executor()
-    tool_result = await tool_executor.execute(tool_call, user_id)
+    tool_result = await tool_executor.execute(tool_call, user_id, user_message=user_message)
     
     # Entferne Tool-Call aus Response
     cleaned_response = tool_parser.remove_tool_calls(response_text)
@@ -498,6 +500,11 @@ async def chat_with_liara(
     current_user: User = Depends(require_active_user),
     db: Session = Depends(get_db)
 ):
+    with reserve_chat_turn(request, current_user.id, db):
+        return await _chat_with_liara(request, current_user, db)
+
+
+async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session):
     """
     Chat mit Liara über Ollama mit Intent Detection und Personalisierung
     """
@@ -679,10 +686,21 @@ async def chat_with_liara(
             )
         
         if direct:
-            new_mood = finish_mood(direct.text)
-            if request.session_id:
-                persist_chat_turn(request_db, request.session_id, current_user.id, request.message,
-                                  direct.text, model="local", mood=new_mood.value)
+            if request.session_id and request.turn_id:
+                try:
+                    _, new_mood = persist_local_turn(
+                        mood_system, interaction_type, intensity, f"turn:{request.turn_id}",
+                        request.message, direct.text,
+                    )
+                except DuplicateTurn as exc:
+                    raise HTTPException(409, "Diese Nachricht wurde bereits beantwortet.") from exc
+                except LookupError as exc:
+                    raise HTTPException(404, "Chat nicht gefunden.") from exc
+            else:
+                new_mood = finish_mood(direct.text)
+                if request.session_id:
+                    persist_chat_turn(request_db, request.session_id, current_user.id, request.message,
+                                      direct.text, model="local", mood=new_mood.value)
             return ChatResponse(response=direct.text, model_used="local",
                                 intent=direct.intent, mood=new_mood.value)
 
@@ -703,6 +721,7 @@ async def chat_with_liara(
         # Intelligente Backend-Auswahl basierend auf Request-Typ
         # Personal#29 B6: linepd routes (model/node by task), so the local
         # Hailo/vLLM/llama.cpp router is bypassed unless Hailo is switched on.
+        selection_result = None
         legacy_routing = hailo_enabled()
         if legacy_routing:
             backend_router: BackendRouter = get_backend_router()
@@ -827,7 +846,7 @@ async def chat_with_liara(
         # === END BACKEND ROUTING ===
         
         # Prüfe auf Tool-Call und führe aus
-        response_text, tool_result = await _execute_tool_call_if_needed(response_text, current_user.id)
+        response_text, tool_result = await _execute_tool_call_if_needed(response_text, current_user.id, request.message)
         
         # Falls Tool verwendet: Zweite LLM-Anfrage mit Tool-Result
         if tool_result:

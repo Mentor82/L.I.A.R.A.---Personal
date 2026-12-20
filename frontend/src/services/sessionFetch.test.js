@@ -127,3 +127,15 @@ test('chat rejects EOF without a terminal event and preserves an explicit retry 
   };
   await assert.rejects(streamChatSSE('/api/chat/stream', { turn_id: turn }), /Abschluss/);
 });
+
+test('one chat completion survives repeated terminal frames and retains the stored ID', async () => {
+  const content = { type: 'content', text: 'Worauf beziehst du dich damit?' };
+  const done = { type: 'done' };
+  const saved = { type: 'persisted', success: true, message_id: 42 };
+  globalThis.fetch = async () => new Response(
+    [content, done, content, done, saved].map(e => `data: ${JSON.stringify(e)}\n\n`).join('')
+  );
+  const events = [];
+  await streamChatSSE('/api/chat/stream', { message: '😡' }, { onEvent: e => events.push(e) });
+  assert.deepEqual(events, [content, done, saved]);
+});

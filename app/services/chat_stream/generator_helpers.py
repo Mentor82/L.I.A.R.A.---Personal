@@ -127,6 +127,8 @@ def web_search_events(web_search_intent, web_search_type, web_search_data, web_s
 
 def _answer_error(reason):
     messages = {
+        "duplicate_turn": "Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu.",
+        "persistence": "Die Antwort konnte nicht gespeichert werden.",
         "empty_response": "Keine abschließende Antwort erhalten. Bereits ausgeführte Aktionen bitte prüfen.",
         "length": "Die Antwort wurde am Ausgabelimit abgeschnitten.",
         "missing_terminal": "Der Abschluss der Antwort konnte nicht bestätigt werden.",

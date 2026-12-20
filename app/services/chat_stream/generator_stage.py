@@ -47,6 +47,8 @@ from services.chat_stream.prompt_stage import (
     load_canonical_history,
 )
 from services.chat_stream.persistence_stage import (
+    DuplicateTurn,
+    persist_local_turn,
     persist_user_turn_under_lock,
     persist_assistant_turn,
 )
@@ -141,7 +143,11 @@ async def stream_ollama_response(
     mood_snapshot = MoodSystem.response_snapshot(mood_system.get_snapshot(), interaction_type, intensity)
     mood_modifier = mood_snapshot["modifier"]
 
-    if user_id is not None and session_id is not None and user_message_id is None:
+    keyed_local = (
+        direct is not None and user_id is not None and session_id is not None
+        and (turn_id is not None or user_message_id is not None)
+    )
+    if not keyed_local and user_id is not None and session_id is not None and user_message_id is None:
         user_message_id = persist_user_turn_under_lock(
             user_id=user_id, session_id=session_id, message=message, model=model,
             mood_snapshot=mood_snapshot, memory_enabled=memory_enabled, used_tools=used_tools,
@@ -197,14 +203,28 @@ async def stream_ollama_response(
         if direct:
             _check_lock_held()
             yield f"data: {json.dumps(metadata)}\n\n"
-            full_response_text = direct.text
-            if user_id is not None and session_id is not None:
-                _check_lock_held()
-                persisted_attempted = True
-                saved_id = await asyncio.to_thread(_persist_turn)
             _check_lock_held()
-            if user_id is not None:
-                mood_system.update_mood(interaction_type, intensity=intensity, turn_key=turn_key)
+            persisted_attempted = True
+            if keyed_local:
+                try:
+                    saved_id, _ = await asyncio.to_thread(
+                        persist_local_turn, mood_system, interaction_type, intensity, turn_key,
+                        message, direct.text, user_message_id=user_message_id,
+                        memory_enabled=memory_enabled, personality=personality,
+                    )
+                except DuplicateTurn:
+                    yield _answer_error("duplicate_turn")
+                    return
+            else:
+                full_response_text = direct.text
+                if user_id is not None and session_id is not None:
+                    saved_id = await asyncio.to_thread(_persist_turn)
+                    if saved_id is None:
+                        yield _answer_error("persistence")
+                        return
+                if user_id is not None:
+                    mood_system.update_mood(interaction_type, intensity=intensity, turn_key=turn_key)
+            _check_lock_held()
             yield f"data: {json.dumps({'type': 'content', 'text': direct.text})}\n\n"
             updated = user_id is not None and mood_system.last_update_applied
             yield f"data: {json.dumps({'type': 'done', 'mood_updated': updated, 'action_executed': False})}\n\n"
@@ -606,7 +626,8 @@ async def stream_ollama_response(
                     tool_call = ToolCall(tool_name=tool_name, parameters=arguments, raw_text="", confidence=1.0)
                     try:
                         tool_result = await _race_with_lock_lost(
-                            tool_executor.execute(tool_call, user_id or 0, session_id=session_id),
+                            tool_executor.execute(tool_call, user_id or 0, session_id=session_id,
+                                                  user_message=message),
                             lock_lost_event
                         )
                     except SessionLockLostError:

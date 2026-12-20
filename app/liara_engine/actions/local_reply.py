@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from operator import add, mul, sub
 
-from liara_engine.nlp.sentiment_analyzer import speaker_text
+from liara_engine.nlp.sentiment_analyzer import speaker_text, tone_signal
 
 
 @dataclass(frozen=True)
@@ -49,6 +49,8 @@ def local_reply(message: str) -> LocalReply | None:
 
     # Exclude quotes and note/task payloads before looking for a command.
     text = " ".join(speaker_text(message).casefold().split())
+    if tone_signal(text) == "unclear_emoji":
+        return LocalReply("unclear_emoji", "Worauf beziehst du dich damit?")
     if _REPO_DELETE.search(text):
         if _REPO_DISCUSSION.fullmatch(text):
             return LocalReply(

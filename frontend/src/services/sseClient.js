@@ -166,6 +166,10 @@ export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
   for await (const event of parseSSEStream(reader, { signal, onComment: () => onActivity?.() })) {
     onActivity?.();
 
+    // The server can still supply the stored message ID after done. Never
+    // append a replayed answer or signal completion twice for this turn.
+    if (endpoint === '/api/chat/stream' && completed && event.type !== 'persisted') continue;
+
     if (event.type === 'error') {
       const errMsg = typeof event.error === 'string'
         ? event.error

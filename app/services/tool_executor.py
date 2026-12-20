@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from sqlalchemy import text
 
 from core.database import SessionLocal
+from liara_engine.actions.local_reply import local_reply
+from liara_engine.actions.note_intent import note_details, note_intent
 from services.tool_registry import get_tool_registry, ToolDefinition
 from services.tool_parser import ToolCall
 from services.web_search_service import get_web_search_service
@@ -50,7 +52,9 @@ class ToolExecutor(SearchToolsMixin):
         tool_call: ToolCall,
         user_id: int,
         check_consent: bool = True,
-        session_id: Optional[int] = None
+        session_id: Optional[int] = None,
+        *,
+        user_message: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Führt Tool-Call aus
@@ -59,6 +63,7 @@ class ToolExecutor(SearchToolsMixin):
             tool_call: Der auszuführende Tool-Call
             user_id: User-ID für Privacy-Checks
             check_consent: Ob Consent geprüft werden soll
+            user_message: Unveränderte Nutzereingabe der Chatroute, getrennt von Modellparametern.
             session_id: Aktuelle Chat-Session, nötig für die workspace_*-Tools.
                 Kommt ausschließlich vom Aufrufer (chat_streaming.py's eigener,
                 serverseitig bekannter session_id) - das Modell selbst liefert
@@ -84,6 +89,20 @@ class ToolExecutor(SearchToolsMixin):
         persist_assistant_turn()/store_memory_async() already use for
         the same reason.
         """
+        # Only the router supplies the original text, never the model's arguments.
+        # This guard is independent of the optional privacy consent check.
+        if user_message is not None and local_reply(user_message):
+            return self._error_result(tool_call.tool_name, "Kein Auftrag für dieses Werkzeug")
+        if tool_call.tool_name == "create_note" and (user_message is not None or session_id is not None):
+            if note_intent(user_message or "") != "create_note":
+                return self._error_result(tool_call.tool_name, "Kein Auftrag für eine Notiz")
+            expected = note_details(user_message)
+            if "clarification" in expected or any(
+                key not in expected or value != expected[key]
+                for key, value in tool_call.parameters.items()
+            ):
+                return self._error_result(tool_call.tool_name, "Notiz weicht vom Auftrag ab")
+
         # Tool aus Registry holen
         tool_def = self.registry.get_tool(tool_call.tool_name)
 

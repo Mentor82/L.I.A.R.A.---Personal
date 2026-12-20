@@ -233,7 +233,8 @@ class MoodSystem:
                 'confidence': DEFAULT_CONFIDENCE,
             }
         )
-        db.commit()
+        if not for_update:
+            db.commit()
 
         query = db.query(UserMoodState).filter(UserMoodState.user_id == self.user_id)
         if for_update:
@@ -290,37 +291,42 @@ class MoodSystem:
         self.last_update_applied = False
         db = SessionLocal()
         try:
-            state = self._get_or_create_state(db, for_update=True)
-            # The account row lock spans the lookup, history insert and state
-            # change. The unique index also guards against other writers.
-            if turn_key:
-                previous = db.query(MoodHistoryEntry).filter_by(
-                    user_id=self.user_id, session_id=self.session_id or 0, turn_key=turn_key
-                ).first()
-                if previous is not None:
-                    return MoodState(previous.mood)
-            current_mood = self._effective(state)[0]
-            target, strength, confidence = self._transition(current_mood, interaction_type, intensity)
-            state.last_session_id = self.session_id
-            # Even identical consecutive signals have a new timestamp.
-            state.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            state.current_mood = target.value
-            state.mood_intensity = strength
-            state.confidence = confidence
-            state.last_interaction_type = interaction_type.value
-
-            db.add(MoodHistoryEntry(
-                user_id=self.user_id, session_id=self.session_id or 0, turn_key=turn_key,
-                mood=state.current_mood,
-                intensity=state.mood_intensity,
-                confidence=state.confidence,
-                interaction_type=interaction_type.value,
-            ))
+            target, applied = self.stage_mood(db, interaction_type, intensity, turn_key)
             db.commit()
-            self.last_update_applied = True
+            self.last_update_applied = applied
             return target
         finally:
             db.close()
+
+    def stage_mood(self, db, interaction_type, intensity, turn_key):
+        """Join the caller's transaction so a response and its unique turn commit together."""
+        state = self._get_or_create_state(db, for_update=True)
+        # The account row lock spans the lookup, history insert and state
+        # change. The unique index also guards against other writers.
+        if turn_key:
+            previous = db.query(MoodHistoryEntry).filter_by(
+                user_id=self.user_id, session_id=self.session_id or 0, turn_key=turn_key
+            ).first()
+            if previous is not None:
+                return MoodState(previous.mood), False
+        current_mood = self._effective(state)[0]
+        target, strength, confidence = self._transition(current_mood, interaction_type, intensity)
+        state.last_session_id = self.session_id
+        # Even identical consecutive signals have a new timestamp.
+        state.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        state.current_mood = target.value
+        state.mood_intensity = strength
+        state.confidence = confidence
+        state.last_interaction_type = interaction_type.value
+
+        db.add(MoodHistoryEntry(
+            user_id=self.user_id, session_id=self.session_id or 0, turn_key=turn_key,
+            mood=state.current_mood,
+            intensity=state.mood_intensity,
+            confidence=state.confidence,
+            interaction_type=interaction_type.value,
+        ))
+        return target, True
 
     def get_snapshot(self) -> Dict:
         """Schneller Read: Mood, Intensity, Confidence + System-Prompt-Modifier."""
@@ -445,11 +451,11 @@ class MoodSystem:
             return InteractionType.REQUEST_CALM
         if re.search(r"\b(?:server|build|dienst|system)\b.{0,50}\b(?:ausgefallen|fehlgeschlagen|abgestürzt)\b", text):
             return InteractionType.WORK_FOCUSED
-        if local_reply(message):
-            return InteractionType.WORK_FOCUSED
         signal = tone_signal(text)
         if signal:
             return InteractionType(signal)
+        if local_reply(message):
+            return InteractionType.WORK_FOCUSED
         if _TEASING.search(text) and _LOSS.search(text) and not _NO_LOSS.search(text):
             return InteractionType.INCIDENT_CONTEXT
         category = get_sentiment_analyzer().analyze_sentiment(message)["category"]
