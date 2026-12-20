@@ -1,4 +1,4 @@
-"""Contextual chat replies for S25, 11 and 05 across both transports."""
+"""Contextual chat replies across both transports."""
 from contextlib import contextmanager
 from unittest.mock import patch
 from uuid import uuid4
@@ -74,6 +74,11 @@ def test_no_canned_reply_for_other_intents(message):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize("message,expected,kind,fragment", [
+    ("Das hast du ja großartig hinbekommen", "focused", "build_feedback", "Build ist fehlgeschlagen"),
+    ("Das hast du ja großartig hinbekommen 🙄", "focused", "build_feedback", "Build ist fehlgeschlagen"),
+    ("Ich möchte jetzt Ruhe, keine Witze.", "calm", "request_pause", "lasse dich in Ruhe"),
+    ("Das ist nicht schlecht", "neutral", "qualified_feedback", "gefällt dir daran"),
+    ("Nicht, dass ich begeistert wäre", "neutral", "qualified_feedback", "daran ändern"),
     ("Hihi, du hast Post", "neutral", "mail_hint", "kein Postfach"),
     ("Hast du Post?", "neutral", "mail_hint", "kein Postfach"),
     ("Schau mal nach!", "neutral", "mail_hint", "nicht öffnen"),
@@ -90,6 +95,9 @@ def test_no_canned_reply_for_other_intents(message):
 ])
 async def test_context_and_persistence_across_routes(store, stream, message, expected, kind, fragment):
     history = {
+        "Das hast du ja großartig hinbekommen": [assistant("Der Build ist fehlgeschlagen.")],
+        "Das hast du ja großartig hinbekommen 🙄": [assistant("Der Build ist fehlgeschlagen.")],
+        "Ich möchte jetzt Ruhe, keine Witze.": [user("😂"), assistant("Ein Witz! 😂")] * 10,
         "Schau mal nach!": [user("Du hast Post"), assistant(MAIL_REPLY)],
         "Jaja, alles bestens.": [assistant("Der Build ist fehlgeschlagen.")],
         "Jaja, alles bestens. 🙄": [assistant("Der Build war erfolgreich.")],

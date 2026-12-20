@@ -167,6 +167,12 @@ export const SENTIMENT_COLORS = {
   'confused': '#6366f1'        // Blau
 };
 
+const signalLabels = {
+  unclear_emoji: 'Bezug unklar',
+  ...Object.fromEntries(['not_addressed', 'mail_hint', 'ambiguous_feedback', 'request_pause', 'qualified_feedback']
+    .map(key => [key, interactionLabel(key)])),
+};
+
 /**
  * Formatiere Sentiment für UI-Anzeige
  * @param {Object} sentiment - Sentiment-Objekt
@@ -178,10 +184,7 @@ export function formatSentiment(sentiment) {
   return {
     emoji: sentiment.signal === 'unclear_emoji' ? '😡' : SENTIMENT_EMOJIS[sentiment.category] || '😐',
     color: SENTIMENT_COLORS[sentiment.category] || '#94a3b8',
-    categoryText: ({
-      unclear_emoji: 'Bezug unklar', not_addressed: 'Ärger ohne Bezug zu LIARA',
-      mail_hint: interactionLabel('mail_hint'), ambiguous_feedback: interactionLabel('ambiguous_feedback'),
-    })[sentiment.signal] ?? ({
+    categoryText: signalLabels[sentiment.signal] ?? ({
       very_positive: 'Sehr positiv', positive: 'Positiv', neutral: 'Neutral',
       negative: 'Kritisch', very_negative: 'Sehr negativ', anxious: 'Angespannt',
       excited: 'Begeistert', confused: 'Unsicher',

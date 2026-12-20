@@ -136,7 +136,7 @@ async def stream_chat(
     # A scoped request (even one starting with "Okay") is not a rating.
     direct = local_reply(request.message)
     if not direct and request.session_id and needs_cue_context(request.message):
-        # A bare "Schau nach" only refers to mail after our own mailbox reply.
+        # Resolve context before recording a rating or starting any tools.
         previous = load_canonical_history(db, request.session_id, user_id=current_user.id, limit=1)
         direct = local_reply(request.message, history=previous)
     if not direct and request.session_id and user_prefs['memory_enabled']:

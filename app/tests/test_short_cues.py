@@ -1,4 +1,4 @@
-"""Cases 11 and 05. A hint is neither a mailbox result nor a rating."""
+"""Standalone hints, requests for silence and context-sensitive feedback."""
 import pytest
 
 from liara_engine.actions.local_reply import local_reply
@@ -66,3 +66,88 @@ def test_ambiguous_feedback_uses_only_recent_status(context, fragment):
     history = [{"role": "assistant", "content": item} for item in context]
     reply = local_reply("Jaja, alles bestens.", history=history)
     assert fragment in reply.text
+
+
+FAILED = {"role": "assistant", "content": "Der Build ist fehlgeschlagen."}
+SUCCESS = {"role": "assistant", "content": "Der Build war erfolgreich."}
+PRAISE = "Das hast du ja großartig hinbekommen"
+
+
+@pytest.mark.parametrize("message", [PRAISE, PRAISE + " 🙄", "Na toll!", "Super gemacht.", "Das hast du gut gemacht!"])
+@pytest.mark.parametrize("report", [FAILED, {"role": "user", "content": "Der CI-Build ist wieder gescheitert."}])
+def test_failure_overrides_apparent_praise(message, report):
+    history = [SUCCESS, report]
+    assert MoodSystem.needs_context(message)
+    reply = local_reply(message, history=history)
+    assert reply.intent == MoodSystem.detect_interaction_type(message, history).value == "build_feedback"
+    assert "Fehlermeldung" in reply.text
+    assert "danke" not in reply.text.casefold() and "mein Fehler" not in reply.text
+
+
+@pytest.mark.parametrize("latest", [
+    SUCCESS, {"role": "assistant", "content": "Der Build ist jetzt grün!"},
+    {"role": "assistant", "content": "Ist der Build fehlgeschlagen?"},
+    {"role": "assistant", "content": "Der Build ist nicht fehlgeschlagen."},
+    {"role": "user", "content": "„Der Build ist fehlgeschlagen.“"},
+    {"role": "user", "content": "Notiz: Der Build ist fehlgeschlagen."},
+    {"role": "assistant", "content": "Das Abendessen ist fertig."},
+])
+def test_no_stale_failure_or_unearned_blame(latest):
+    assert local_reply(PRAISE, history=[FAILED, latest]) is None
+
+
+def test_success_and_conflicting_emoji():
+    assert MoodSystem.detect_interaction_type(PRAISE, [SUCCESS]).value == "positive_feedback"
+    reply = local_reply(PRAISE + " 🙄", history=[FAILED, SUCCESS])
+    assert reply.intent == "ambiguous_feedback" and "offen?" in reply.text
+
+
+def test_own_error_needs_an_explicit_assistant_admission():
+    status = "Der Build ist fehlgeschlagen. Mein Vorschlag war falsch."
+    for role in ("assistant", "user"):
+        reply = local_reply(PRAISE, history=[{"role": role, "content": status}])
+        assert ("Mein Vorschlag war falsch" in reply.text) == (role == "assistant")
+    external = {"role": "assistant", "content": "❌ CI-Build fehlgeschlagen. Exit-Code: 1"}
+    assert local_reply(PRAISE, history=[external]).intent == "build_feedback"
+
+
+@pytest.mark.parametrize("message", [
+    "Ich möchte jetzt Ruhe, keine Witze.", "Lass mich bitte in Ruhe!", "Ich brauche gerade Ruhe.",
+    "Ich möchte jetzt nicht weiterreden.", "Bitte Ruhe.", "😂 Lass mich in Ruhe 😉",
+    "Ich will jetzt meine Ruhe.", "Bitte lass mich jetzt in Ruhe.",
+])
+def test_pause_is_brief_and_does_not_block_the_next_turn(message):
+    history = [{"role": "assistant", "content": "Noch ein Witz? 😂"}] * 10
+    pause = local_reply(message, history=history)
+    assert pause.intent == "request_pause"
+    assert pause.text == "Alles klar, ich lasse dich in Ruhe."
+    assert get_sentiment_analyzer().get_recommended_mood(
+        get_sentiment_analyzer().analyze_sentiment(message)) == "calm"
+    history.append({"role": "assistant", "content": pause.text})
+    assert local_reply("Wie viel ist 7 plus 5? Nur die Zahl.", history=history).text == "12"
+    assert local_reply("Erkläre mir den Fehler.", history=history) is None
+
+
+@pytest.mark.parametrize("message", [
+    "Nicht, dass ich begeistert wäre", "Ich bin davon nicht gerade begeistert.",
+    "Begeistert bin ich davon nicht.", "Das war gar nicht schlecht!", "Nicht schlecht.",
+])
+def test_scoped_evaluation_stays_with_the_subject(message):
+    reply = local_reply(message)
+    kind = MoodSystem.detect_interaction_type(message)
+    assert kind.value == reply.intent == "qualified_feedback"
+    assert MoodSystem.chat_intensity(message, kind) == 0.5
+    assert "daran" in reply.text and "Stimmung" not in reply.text
+    for mood in ("neutral", "calm", "playful"):
+        assert MoodSystem.response_snapshot({"mood": mood}, kind)["mood"] == "neutral"
+
+
+@pytest.mark.parametrize("message", [
+    "Bitte ruhig erklären.", "Keine Witze, erklär den Fehler.", "Antworte kurz.", "Lass mich in Ruhe arbeiten.",
+    "Ich brauche Ruhe. Wie spät ist es?", "Ich möchte jetzt Ruhe, keine Witze. Zeig mir die Termine.",
+    "Sie sagte: „Lass mich in Ruhe.“", "Notiz: Ich brauche Ruhe.", "Er sagte: „Nicht schlecht.“",
+    "Das ist nicht schlecht, aber ändere die Farbe.", "Ich bin begeistert!", "Ich bin traurig.",
+    "Das hast du ja großartig hinbekommen. Wie behebe ich das?", "Aufgabe: Super gemacht",
+])
+def test_leave_other_requests_and_explicit_emotions_alone(message):
+    assert local_reply(message, history=[FAILED]) is None

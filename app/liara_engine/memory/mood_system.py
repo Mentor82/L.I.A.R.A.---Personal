@@ -42,6 +42,9 @@ class MoodState(str, Enum):
 class InteractionType(str, Enum):
     """Typen von User-Interaktionen."""
     REQUEST_CALM = "request_calm"
+    REQUEST_PAUSE = "request_pause"
+    BUILD_FEEDBACK = "build_feedback"
+    QUALIFIED_FEEDBACK = "qualified_feedback"
     REQUEST_FACTUAL = "request_factual"
     NEUTRAL = "neutral"
     TASK_COMPLETED = "task_completed"
@@ -74,6 +77,9 @@ MOOD_TRAIT_MODIFIERS = {
 INTERACTION_MOOD_MAP = {
     InteractionType.NEUTRAL: MoodState.NEUTRAL,
     InteractionType.REQUEST_CALM: MoodState.CALM,
+    InteractionType.REQUEST_PAUSE: MoodState.CALM,
+    InteractionType.BUILD_FEEDBACK: MoodState.FOCUSED,
+    InteractionType.QUALIFIED_FEEDBACK: MoodState.NEUTRAL,
     InteractionType.REQUEST_FACTUAL: MoodState.FOCUSED,
     InteractionType.TASK_COMPLETED: MoodState.ENERGETIC,
     InteractionType.STRESSED_USER: MoodState.SUPPORTIVE,
@@ -108,8 +114,7 @@ _RESPONSE_HINTS = {
         "der Betaversion. 😄“ Kein Dank, keine Wertung als Lob oder Beleidigung, keine Rückfrage."
     ),
     InteractionType.UNCLEAR_EMOJI: UNCLEAR_EMOJI_PROMPT,
-    InteractionType.MAIL_HINT: CUE_HINTS["mail_hint"],
-    InteractionType.AMBIGUOUS_FEEDBACK: CUE_HINTS["ambiguous_feedback"],
+    **{InteractionType(key): hint for key, hint in CUE_HINTS.items()},
     InteractionType.INCIDENT_CONTEXT: (
         "Greife den geschilderten Datenverlust ausdrücklich auf. Frage konkret nach den "
         "fehlenden Dateien oder der letzten intakten Sicherung. Beispiel: „Welche Dateien "
@@ -231,8 +236,12 @@ class MoodSystem:
     def chat_intensity(message: str, interaction_type: InteractionType) -> float:
         """Style strength, not a probability. Repeated emojis count as a single cue."""
         text = speaker_text(message)
-        if interaction_type in (InteractionType.REQUEST_CALM, InteractionType.REQUEST_FACTUAL):
+        if interaction_type in (InteractionType.REQUEST_CALM, InteractionType.REQUEST_PAUSE,
+                                InteractionType.REQUEST_FACTUAL):
             return 0.8
+        # Negation filtering can leave only punctuation in a full spoken assessment.
+        if interaction_type == InteractionType.QUALIFIED_FEEDBACK:
+            return DEFAULT_INTENSITY
         if not re.search(r"\w", text) and interaction_type != InteractionType.NEUTRAL:
             return 0.35
         if interaction_type in (InteractionType.POSITIVE_FEEDBACK, InteractionType.NEGATIVE_FEEDBACK,

@@ -53,8 +53,12 @@ test('unclear emoji and explicitly unrelated frustration have distinct labels', 
   assert.equal(interactionLabel('backup_feedback'), 'Rückfrage zum Backup-Vorschlag');
 });
 
-test('mail hints and ambiguous feedback stay distinct in preview and history', () => {
-  for (const [signal, label] of [['mail_hint', 'Hinweis auf Post'], ['ambiguous_feedback', 'Mehrdeutige Rückmeldung']]) {
+test('short cues stay distinct in preview and history', () => {
+  assert.equal(interactionLabel('build_feedback'), 'Rückmeldung zum Buildfehler');
+  for (const [signal, label] of [
+    ['mail_hint', 'Hinweis auf Post'], ['ambiguous_feedback', 'Mehrdeutige Rückmeldung'],
+    ['request_pause', 'Gesprächspause gewünscht'], ['qualified_feedback', 'Zurückhaltende Bewertung'],
+  ]) {
     assert.equal(formatSentiment({ category: 'neutral', signal, score: 0 }).categoryText, label);
     assert.equal(interactionLabel(signal), label);
   }

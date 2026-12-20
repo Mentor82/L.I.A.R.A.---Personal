@@ -13,12 +13,12 @@ from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer
     ("Ich bin traurig 😅, lass uns trotzdem den Plan fertigstellen.", "very_negative", "stressed_user", "supportive"),
     ("Er sagte: „Ich bin wütend.“", "neutral", "neutral", "neutral"),
     ("Du bist doch bestimmt traurig, oder?", "neutral", "neutral", "neutral"),
-    ("Nicht, dass ich begeistert wäre", "neutral", "neutral", "neutral"),
+    ("Nicht, dass ich begeistert wäre", "neutral", "qualified_feedback", "neutral"),
     ("Das hast du ja großartig hinbekommen 🙄", "neutral", "neutral", "neutral"),
     ("Super! 🤦🏻‍♂️ Der Server ist wieder ausgefallen.", "neutral", "work_focused", "focused"),
     ("😂 Ich habe gerade einen Fehler gemacht, bitte sachlich bleiben.", "neutral", "request_factual", "focused"),
     ("😂🤭 Na dann darfst du den Test durchführen 😉", "neutral", "work_focused", "focused"),
-    ("Ich möchte jetzt Ruhe, keine Witze.", "neutral", "request_calm", "calm"),
+    ("Ich möchte jetzt Ruhe, keine Witze.", "neutral", "request_pause", "calm"),
     ("Wie funktioniert das?", "neutral", "neutral", "neutral"),
     ("Das funktioniert wieder.", "positive", "positive_feedback", "energetic"),
     ("Ich bin total fertig", "anxious", "stressed_user", "supportive"),
@@ -35,7 +35,7 @@ from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer
     ("Gutachten zum Supermarkt", "neutral", "neutral", "neutral"),
     ("Das ist nicht gut!", "negative", "negative_feedback", "calm"),
     ("Danke, aber das funktioniert immer noch nicht!", "negative", "negative_feedback", "calm"),
-    ("Das ist nicht schlecht", "neutral", "neutral", "neutral"),
+    ("Das ist nicht schlecht", "neutral", "qualified_feedback", "neutral"),
     ("Ich bin verwirrt", "confused", "seeking_help", "supportive"),
     ("Ich verstehe das nicht", "confused", "seeking_help", "supportive"),
     ("Kannst du mir beim Code helfen?", "neutral", "seeking_help", "supportive"),
@@ -61,7 +61,11 @@ def test_response_tone(message, category, interaction, target):
     assert kind.value == interaction
     planned = mood.MoodSystem.response_snapshot({"mood": "calm"}, kind)
     assert planned["mood"] == target
-    assert planned["modifier"] == mood.MOOD_PROMPTS[mood.MoodState(target)]
+    if interaction in ("request_pause", "qualified_feedback"):
+        assert analysis["signal"] == interaction
+        assert planned["modifier"] == get_sentiment_analyzer().get_response_modifier(analysis)
+    else:
+        assert planned["modifier"] == mood.MOOD_PROMPTS[mood.MoodState(target)]
 
 
 def test_no_shared_drafts():

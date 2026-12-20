@@ -360,6 +360,8 @@ class SentimentAnalyzer:
         Returns:
             Empfohlener MoodState (als String)
         """
+        if sentiment_result.get('signal') == 'request_pause':
+            return 'calm'
         if sentiment_result.get('signal') == 'unclear_emoji':
             return 'neutral'
         if sentiment_result.get('signal') == 'not_addressed':
