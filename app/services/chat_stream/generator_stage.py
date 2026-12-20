@@ -19,18 +19,12 @@ from core.mirko_logger import get_mirko_logger, should_log_for_user
 from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
 from liara_engine.nlp.task_continuation import continuation
 from services.config_service import get_config_service
-from services.factcheck_splitter import FactCheckBlockExtractor, parse_factcheck_items
 from services.linep_provider import get_linep_provider, linep_enabled, LinepOutputLimitError, LinepUnavailableError
 from services.cluster_info import cluster_configured
 from services.ollama_capabilities import model_supports_tools, get_model_num_predict
-from services.task_splitter import TaskBlockExtractor, parse_task_items
-from services.thinking_splitter import ThinkingSplitter
 from liara_engine.actions.local_reply import local_reply
 from services.tool_executor import get_tool_executor
 from services.tool_parser import ToolCall, get_tool_parser
-from services.toolcall_splitter import ToolCallBlockExtractor
-from services.workspace_artifact_splitter import WorkspaceArtifactBlockExtractor, parse_workspace_artifact
-from services.workspace_artifacts import save_artifact
 
 from services.chat_stream.lock_guard import (
     SessionLockLostError,
@@ -56,11 +50,10 @@ from services.chat_stream.persistence_stage import (
 from services.chat_persistence import persist_assistant_message
 from services.chat_stream.generator_helpers import (
     _resolve_symbol,
-    _append_linep_tool_call,
-    _handle_workspace_artifact_blocks,
     calculate_usage_stats,
     web_search_events, _answer_error, tool_result_events,
 )
+from services.chat_stream.response_blocks import ResponseBlocks, ResponseState
 from services.chat_stream.request_stage import chat_tools, ollama_payload, prepare_context
 
 logger = logging.getLogger(__name__)
@@ -161,8 +154,7 @@ async def stream_ollama_response(
     )
 
     full_response_text = ""
-    full_thinking_text = ""
-    full_tasks_items = None
+    response_state = ResponseState()
     total_prompt_tokens = 0
     total_eval_tokens = 0
     persisted_attempted = False
@@ -185,11 +177,11 @@ async def stream_ollama_response(
             user_id=user_id,
             session_id=session_id,
             full_response_text=full_response_text,
-            full_thinking_text=full_thinking_text,
+            full_thinking_text=response_state.thinking,
             model=model,
             mood_snapshot=mood_snapshot,
             tokens=tokens_data,
-            tasks=full_tasks_items,
+            tasks=response_state.tasks,
             user_message_id=user_message_id,
             personality=personality,
             memory_enabled=memory_enabled,
@@ -349,15 +341,14 @@ async def stream_ollama_response(
 
             payload = ollama_payload(model, messages, temperature, num_predict, iteration_tools)
 
-            thinking_splitter = ThinkingSplitter()
-            task_extractor = TaskBlockExtractor()
-            factcheck_extractor = FactCheckBlockExtractor()
-            artifact_extractor = WorkspaceArtifactBlockExtractor()
-            toolcall_extractor = ToolCallBlockExtractor() if transport == "linep" else None
             # LiNeP raises on missing COMPLETED. Ollama requires explicit done.
             completed = transport == "linep"
             turn_content = ""
             turn_tool_calls = []
+            blocks = ResponseBlocks(
+                response_state, record_content, user_id, session_id,
+                linep_calls=turn_tool_calls if transport == "linep" else None,
+            )
 
             if transport == "linep":
                 async for event_kind, event_payload in _with_lock_lost_guard(
@@ -368,8 +359,7 @@ async def stream_ollama_response(
                 ):
                     _check_lock_held()
                     if event_kind == "thinking":
-                        full_thinking_text += event_payload
-                        yield f"data: {json.dumps({'type': 'thinking', 'text': event_payload})}\n\n"
+                        yield response_state.record_thinking(event_payload)
                         continue
 
                     if event_kind == "tool_call":
@@ -385,105 +375,11 @@ async def stream_ollama_response(
                             raise LinepUnavailableError("Invalid tool-call structure")
                         continue
 
-                    content = event_payload
-                    thinking_part, content_part = thinking_splitter.feed(content)
-                    if thinking_part:
-                        full_thinking_text += thinking_part
-                        yield f"data: {json.dumps({'type': 'thinking', 'text': thinking_part})}\n\n"
-
-                    if content_part:
-                        content_part, completed_task_blocks = task_extractor.feed(content_part)
-                        for raw_block in completed_task_blocks:
-                            full_tasks_items = parse_task_items(raw_block)
-                            yield f"data: {json.dumps({'type': 'tasks', 'items': full_tasks_items})}\n\n"
-
-                    if content_part:
-                        content_part, completed_factcheck_blocks = factcheck_extractor.feed(content_part)
-                        for raw_block in completed_factcheck_blocks:
-                            yield f"data: {json.dumps({'type': 'factcheck', 'items': parse_factcheck_items(raw_block)})}\n\n"
-
-                    if content_part:
-                        content_part, completed_artifact_blocks = artifact_extractor.feed(content_part)
-                        async for sse_line in _handle_workspace_artifact_blocks(completed_artifact_blocks, user_id, session_id):
-                            yield sse_line
-
-                    if content_part:
-                        content_part, completed_toolcall_blocks = toolcall_extractor.feed(content_part)
-                        for raw_block in completed_toolcall_blocks:
-                            _append_linep_tool_call(turn_tool_calls, raw_block)
-
-                    if content_part:
-                        if event := record_content(content_part):
-                            yield event
-
-                leftover_thinking, leftover_content = thinking_splitter.flush()
-                if leftover_thinking:
-                    full_thinking_text += leftover_thinking
-                    yield f"data: {json.dumps({'type': 'thinking', 'text': leftover_thinking})}\n\n"
-                if leftover_content:
-                    leftover_content, leftover_task_blocks = task_extractor.feed(leftover_content)
-                    for raw_block in leftover_task_blocks:
-                        full_tasks_items = parse_task_items(raw_block)
-                        yield f"data: {json.dumps({'type': 'tasks', 'items': full_tasks_items})}\n\n"
-                    if leftover_content:
-                        leftover_content, leftover_factcheck_blocks = factcheck_extractor.feed(leftover_content)
-                        for raw_block in leftover_factcheck_blocks:
-                            yield f"data: {json.dumps({'type': 'factcheck', 'items': parse_factcheck_items(raw_block)})}\n\n"
-                        if leftover_content:
-                            leftover_content, leftover_artifact_blocks = artifact_extractor.feed(leftover_content)
-                            async for sse_line in _handle_workspace_artifact_blocks(leftover_artifact_blocks, user_id, session_id):
-                                yield sse_line
-                        if leftover_content:
-                            leftover_content, leftover_toolcall_blocks = toolcall_extractor.feed(leftover_content)
-                            for raw_block in leftover_toolcall_blocks:
-                                _append_linep_tool_call(turn_tool_calls, raw_block)
-                            if leftover_content:
-                                if event := record_content(leftover_content):
-                                    yield event
-
-                final_task_content = task_extractor.flush()
-                if final_task_content:
-                    final_task_content, final_task_factcheck_blocks = factcheck_extractor.feed(final_task_content)
-                    for raw_block in final_task_factcheck_blocks:
-                        yield f"data: {json.dumps({'type': 'factcheck', 'items': parse_factcheck_items(raw_block)})}\n\n"
-                    if final_task_content:
-                        final_task_content, final_task_artifact_blocks = artifact_extractor.feed(final_task_content)
-                        async for sse_line in _handle_workspace_artifact_blocks(final_task_artifact_blocks, user_id, session_id):
-                            yield sse_line
-                    if final_task_content:
-                        final_task_content, final_task_toolcall_blocks = toolcall_extractor.feed(final_task_content)
-                        for raw_block in final_task_toolcall_blocks:
-                            _append_linep_tool_call(turn_tool_calls, raw_block)
-                        if final_task_content:
-                            if event := record_content(final_task_content):
-                                yield event
-
-                final_factcheck_content = factcheck_extractor.flush()
-                if final_factcheck_content:
-                    final_factcheck_content, final_fc_artifact_blocks = artifact_extractor.feed(final_factcheck_content)
-                    async for sse_line in _handle_workspace_artifact_blocks(final_fc_artifact_blocks, user_id, session_id):
-                        yield sse_line
-                if final_factcheck_content:
-                    final_factcheck_content, final_fc_toolcall_blocks = toolcall_extractor.feed(final_factcheck_content)
-                    for raw_block in final_fc_toolcall_blocks:
-                        _append_linep_tool_call(turn_tool_calls, raw_block)
-                    if final_factcheck_content:
-                        if event := record_content(final_factcheck_content):
-                            yield event
-
-                final_artifact_content = artifact_extractor.flush()
-                if final_artifact_content:
-                    final_artifact_content, final_artifact_toolcall_blocks = toolcall_extractor.feed(final_artifact_content)
-                    for raw_block in final_artifact_toolcall_blocks:
-                        _append_linep_tool_call(turn_tool_calls, raw_block)
-                    if final_artifact_content:
-                        if event := record_content(final_artifact_content):
-                            yield event
-
-                final_toolcall_content = toolcall_extractor.flush()
-                if final_toolcall_content:
-                    if event := record_content(final_toolcall_content):
+                    async for event in blocks.feed(event_payload):
                         yield event
+
+                async for event in blocks.flush():
+                    yield event
 
                 if not turn_tool_calls and iteration_tools:
                     fallback_call = get_tool_parser().extract_tool_call(turn_content)
@@ -508,35 +404,12 @@ async def stream_ollama_response(
 
                                         native_thinking = chunk["message"].get("thinking", "")
                                         if native_thinking:
-                                            full_thinking_text += native_thinking
-                                            yield f"data: {json.dumps({'type': 'thinking', 'text': native_thinking})}\n\n"
+                                            yield response_state.record_thinking(native_thinking)
 
                                         content = chunk["message"].get("content", "")
                                         if content:
-                                            thinking_part, content_part = thinking_splitter.feed(content)
-                                            if thinking_part:
-                                                full_thinking_text += thinking_part
-                                                yield f"data: {json.dumps({'type': 'thinking', 'text': thinking_part})}\n\n"
-
-                                            if content_part:
-                                                content_part, completed_task_blocks = task_extractor.feed(content_part)
-                                                for raw_block in completed_task_blocks:
-                                                    full_tasks_items = parse_task_items(raw_block)
-                                                    yield f"data: {json.dumps({'type': 'tasks', 'items': full_tasks_items})}\n\n"
-
-                                            if content_part:
-                                                content_part, completed_factcheck_blocks = factcheck_extractor.feed(content_part)
-                                                for raw_block in completed_factcheck_blocks:
-                                                    yield f"data: {json.dumps({'type': 'factcheck', 'items': parse_factcheck_items(raw_block)})}\n\n"
-
-                                            if content_part:
-                                                content_part, completed_artifact_blocks = artifact_extractor.feed(content_part)
-                                                async for sse_line in _handle_workspace_artifact_blocks(completed_artifact_blocks, user_id, session_id):
-                                                    yield sse_line
-
-                                            if content_part:
-                                                if event := record_content(content_part):
-                                                    yield event
+                                            async for event in blocks.feed(content):
+                                                yield event
 
                                     if chunk.get("error"):
                                         yield _answer_error("provider_error")
@@ -551,51 +424,8 @@ async def stream_ollama_response(
                                         if chunk.get("eval_count"):
                                             total_eval_tokens += chunk.get("eval_count", 0)
 
-                                        leftover_thinking, leftover_content = thinking_splitter.flush()
-                                        if leftover_thinking:
-                                            full_thinking_text += leftover_thinking
-                                            yield f"data: {json.dumps({'type': 'thinking', 'text': leftover_thinking})}\n\n"
-                                        if leftover_content:
-                                            leftover_content, leftover_task_blocks = task_extractor.feed(leftover_content)
-                                            for raw_block in leftover_task_blocks:
-                                                full_tasks_items = parse_task_items(raw_block)
-                                                yield f"data: {json.dumps({'type': 'tasks', 'items': full_tasks_items})}\n\n"
-                                            if leftover_content:
-                                                leftover_content, leftover_factcheck_blocks = factcheck_extractor.feed(leftover_content)
-                                                for raw_block in leftover_factcheck_blocks:
-                                                    yield f"data: {json.dumps({'type': 'factcheck', 'items': parse_factcheck_items(raw_block)})}\n\n"
-                                                if leftover_content:
-                                                    leftover_content, leftover_artifact_blocks = artifact_extractor.feed(leftover_content)
-                                                    async for sse_line in _handle_workspace_artifact_blocks(leftover_artifact_blocks, user_id, session_id):
-                                                        yield sse_line
-                                                if leftover_content:
-                                                    if event := record_content(leftover_content):
-                                                        yield event
-
-                                        final_task_content = task_extractor.flush()
-                                        if final_task_content:
-                                            final_task_content, final_task_factcheck_blocks = factcheck_extractor.feed(final_task_content)
-                                            for raw_block in final_task_factcheck_blocks:
-                                                yield f"data: {json.dumps({'type': 'factcheck', 'items': parse_factcheck_items(raw_block)})}\n\n"
-                                            if final_task_content:
-                                                final_task_content, final_task_artifact_blocks = artifact_extractor.feed(final_task_content)
-                                                async for sse_line in _handle_workspace_artifact_blocks(final_task_artifact_blocks, user_id, session_id):
-                                                    yield sse_line
-                                            if final_task_content:
-                                                if event := record_content(final_task_content):
-                                                    yield event
-                                        final_factcheck_content = factcheck_extractor.flush()
-                                        if final_factcheck_content:
-                                            final_factcheck_content, final_fc_artifact_blocks = artifact_extractor.feed(final_factcheck_content)
-                                            async for sse_line in _handle_workspace_artifact_blocks(final_fc_artifact_blocks, user_id, session_id):
-                                                yield sse_line
-                                        if final_factcheck_content:
-                                            if event := record_content(final_factcheck_content):
-                                                yield event
-                                        final_artifact_content = artifact_extractor.flush()
-                                        if final_artifact_content:
-                                            if event := record_content(final_artifact_content):
-                                                yield event
+                                        async for event in blocks.flush():
+                                            yield event
                                         break
 
                                 except json.JSONDecodeError:
@@ -651,8 +481,8 @@ async def stream_ollama_response(
                         yield event
                     inner_result = tool_result.get("result") or {}
                     if tool_result.get("success") and inner_result.get("type") == "tasks":
-                        full_tasks_items = inner_result.get("items", [])
-                        yield f"data: {json.dumps({'type': 'tasks', 'items': full_tasks_items})}\n\n"
+                        response_state.tasks = inner_result.get("items", [])
+                        yield f"data: {json.dumps({'type': 'tasks', 'items': response_state.tasks})}\n\n"
 
                     tool_message = {"role": "tool", "content": json.dumps(tool_result)}
                     if tc.get("id"):
@@ -686,7 +516,7 @@ async def stream_ollama_response(
         usage_info = calculate_usage_stats(
             prompt_tokens=total_prompt_tokens,
             eval_tokens=total_eval_tokens,
-            thinking_text=full_thinking_text,
+            thinking_text=response_state.thinking,
             response_text=full_response_text,
             messages=messages
         )
