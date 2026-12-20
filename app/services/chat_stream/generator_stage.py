@@ -16,7 +16,7 @@ import httpx
 
 from core.database import SessionLocal
 from core.mirko_logger import get_mirko_logger, should_log_for_user
-from liara_engine.memory.mood_system import MoodSystem
+from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
 from services.config_service import get_config_service
 from services.factcheck_splitter import FactCheckBlockExtractor, parse_factcheck_items
 from services.linep_provider import get_linep_provider, linep_enabled, LinepUnavailableError
@@ -123,31 +123,25 @@ async def stream_ollama_response(
     if session_lock is not None:
         lock_watchdog_task = asyncio.create_task(watchdog_fn(session_lock, lock_lost_event))
 
+    if conversation_history is None and user_id is not None and session_id is not None:
+        try:
+            with SessionLocal() as db_turn:
+                conversation_history = load_canonical_history(db_turn, session_id, user_id=user_id)
+        except Exception:
+            logger.exception("Could not load previous chat turns")
+            conversation_history = []
+
     mood_system = mood_cls(user_id, session_id=session_id)
-    interaction_type = mood_cls.detect_interaction_type(message)
+    interaction_type = mood_cls.detect_interaction_type(message, history=conversation_history)
     intensity = MoodSystem.chat_intensity(message, interaction_type)
     mood_snapshot = MoodSystem.response_snapshot(mood_system.get_snapshot(), interaction_type, intensity)
     mood_modifier = mood_snapshot["modifier"]
 
-    if user_id is not None and session_id is not None:
-        db_turn = SessionLocal()
-        try:
-            if conversation_history is None:
-                conversation_history = load_canonical_history(db_turn, session_id)
-            if user_message_id is None:
-                user_message_id = persist_user_turn_under_lock(
-                    user_id=user_id,
-                    session_id=session_id,
-                    message=message,
-                    model=model,
-                    mood_snapshot=mood_snapshot,
-                    memory_enabled=memory_enabled,
-                    used_tools=used_tools,
-                )
-        except Exception as e:
-            logger.error(f"Turn history read and user turn persistence failed: {e}")
-        finally:
-            db_turn.close()
+    if user_id is not None and session_id is not None and user_message_id is None:
+        user_message_id = persist_user_turn_under_lock(
+            user_id=user_id, session_id=session_id, message=message, model=model,
+            mood_snapshot=mood_snapshot, memory_enabled=memory_enabled, used_tools=used_tools,
+        )
 
     # Retransmitted requests can get a different DB message ID. Prefer
     # their stable client UUID, falling back to an existing persisted ID.
@@ -192,14 +186,29 @@ async def stream_ollama_response(
     if context_res.memory_items is not None:
         memory_context = context_res.memory_items
 
-    ollama_tools = chat_tools(supports_tools, model, user_id, session_id)
-
+    # Hold only standalone teasing until its short answer can be checked.
+    # The browser and the database must receive the same final text.
+    check_reply = not (images or action_result or web_search_data) and needs_reply_check(message, interaction_type)
+    ollama_tools = None if check_reply else chat_tools(supports_tools, model, user_id, session_id)
     full_response_text = ""
     full_thinking_text = ""
     full_tasks_items = None
     total_prompt_tokens = 0
     total_eval_tokens = 0
     persisted_attempted = False
+
+    def record_content(part):
+        nonlocal full_response_text, turn_content
+        turn_content += part
+        if check_reply:
+            return None
+        full_response_text += part
+        try:
+            if username and should_log_for_user(username):
+                mlogger.log_sse_chunk("content", content=part)
+        except Exception:
+            logger.debug("Could not log content", exc_info=True)
+        return f"data: {json.dumps({'type': 'content', 'text': part})}\n\n"
 
     def _persist_turn(interrupted: bool = False, tokens_data: Optional[Dict[str, Any]] = None) -> Optional[int]:
         return persist_assistant_turn(
@@ -355,14 +364,8 @@ async def stream_ollama_response(
                             _append_linep_tool_call(turn_tool_calls, raw_block)
 
                     if content_part:
-                        turn_content += content_part
-                        full_response_text += content_part
-                        try:
-                            if username and should_log_for_user(username):
-                                mlogger.log_sse_chunk("content", content=content_part)
-                        except:
-                            pass
-                        yield f"data: {json.dumps({'type': 'content', 'text': content_part})}\n\n"
+                        if event := record_content(content_part):
+                            yield event
 
                 leftover_thinking, leftover_content = thinking_splitter.flush()
                 if leftover_thinking:
@@ -386,9 +389,8 @@ async def stream_ollama_response(
                             for raw_block in leftover_toolcall_blocks:
                                 _append_linep_tool_call(turn_tool_calls, raw_block)
                             if leftover_content:
-                                turn_content += leftover_content
-                                full_response_text += leftover_content
-                                yield f"data: {json.dumps({'type': 'content', 'text': leftover_content})}\n\n"
+                                if event := record_content(leftover_content):
+                                    yield event
 
                 final_task_content = task_extractor.flush()
                 if final_task_content:
@@ -404,9 +406,8 @@ async def stream_ollama_response(
                         for raw_block in final_task_toolcall_blocks:
                             _append_linep_tool_call(turn_tool_calls, raw_block)
                         if final_task_content:
-                            turn_content += final_task_content
-                            full_response_text += final_task_content
-                            yield f"data: {json.dumps({'type': 'content', 'text': final_task_content})}\n\n"
+                            if event := record_content(final_task_content):
+                                yield event
 
                 final_factcheck_content = factcheck_extractor.flush()
                 if final_factcheck_content:
@@ -418,9 +419,8 @@ async def stream_ollama_response(
                     for raw_block in final_fc_toolcall_blocks:
                         _append_linep_tool_call(turn_tool_calls, raw_block)
                     if final_factcheck_content:
-                        turn_content += final_factcheck_content
-                        full_response_text += final_factcheck_content
-                        yield f"data: {json.dumps({'type': 'content', 'text': final_factcheck_content})}\n\n"
+                        if event := record_content(final_factcheck_content):
+                            yield event
 
                 final_artifact_content = artifact_extractor.flush()
                 if final_artifact_content:
@@ -428,15 +428,13 @@ async def stream_ollama_response(
                     for raw_block in final_artifact_toolcall_blocks:
                         _append_linep_tool_call(turn_tool_calls, raw_block)
                     if final_artifact_content:
-                        turn_content += final_artifact_content
-                        full_response_text += final_artifact_content
-                        yield f"data: {json.dumps({'type': 'content', 'text': final_artifact_content})}\n\n"
+                        if event := record_content(final_artifact_content):
+                            yield event
 
                 final_toolcall_content = toolcall_extractor.flush()
                 if final_toolcall_content:
-                    turn_content += final_toolcall_content
-                    full_response_text += final_toolcall_content
-                    yield f"data: {json.dumps({'type': 'content', 'text': final_toolcall_content})}\n\n"
+                    if event := record_content(final_toolcall_content):
+                        yield event
 
                 if not turn_tool_calls and iteration_tools:
                     fallback_call = get_tool_parser().extract_tool_call(turn_content)
@@ -488,14 +486,8 @@ async def stream_ollama_response(
                                                     yield sse_line
 
                                             if content_part:
-                                                turn_content += content_part
-                                                full_response_text += content_part
-                                                try:
-                                                    if username and should_log_for_user(username):
-                                                        mlogger.log_sse_chunk("content", content=content_part)
-                                                except:
-                                                    pass
-                                                yield f"data: {json.dumps({'type': 'content', 'text': content_part})}\n\n"
+                                                if event := record_content(content_part):
+                                                    yield event
 
                                     if chunk.get("error"):
                                         yield _answer_error("provider_error")
@@ -528,9 +520,8 @@ async def stream_ollama_response(
                                                     async for sse_line in _handle_workspace_artifact_blocks(leftover_artifact_blocks, user_id, session_id):
                                                         yield sse_line
                                                 if leftover_content:
-                                                    turn_content += leftover_content
-                                                    full_response_text += leftover_content
-                                                    yield f"data: {json.dumps({'type': 'content', 'text': leftover_content})}\n\n"
+                                                    if event := record_content(leftover_content):
+                                                        yield event
 
                                         final_task_content = task_extractor.flush()
                                         if final_task_content:
@@ -542,23 +533,20 @@ async def stream_ollama_response(
                                                 async for sse_line in _handle_workspace_artifact_blocks(final_task_artifact_blocks, user_id, session_id):
                                                     yield sse_line
                                             if final_task_content:
-                                                turn_content += final_task_content
-                                                full_response_text += final_task_content
-                                                yield f"data: {json.dumps({'type': 'content', 'text': final_task_content})}\n\n"
+                                                if event := record_content(final_task_content):
+                                                    yield event
                                         final_factcheck_content = factcheck_extractor.flush()
                                         if final_factcheck_content:
                                             final_factcheck_content, final_fc_artifact_blocks = artifact_extractor.feed(final_factcheck_content)
                                             async for sse_line in _handle_workspace_artifact_blocks(final_fc_artifact_blocks, user_id, session_id):
                                                 yield sse_line
                                         if final_factcheck_content:
-                                            turn_content += final_factcheck_content
-                                            full_response_text += final_factcheck_content
-                                            yield f"data: {json.dumps({'type': 'content', 'text': final_factcheck_content})}\n\n"
+                                            if event := record_content(final_factcheck_content):
+                                                yield event
                                         final_artifact_content = artifact_extractor.flush()
                                         if final_artifact_content:
-                                            turn_content += final_artifact_content
-                                            full_response_text += final_artifact_content
-                                            yield f"data: {json.dumps({'type': 'content', 'text': final_artifact_content})}\n\n"
+                                            if event := record_content(final_artifact_content):
+                                                yield event
                                         break
 
                                 except json.JSONDecodeError:
@@ -566,6 +554,9 @@ async def stream_ollama_response(
 
             if not completed:
                 yield _answer_error("missing_terminal")
+                return
+            if check_reply and turn_tool_calls:
+                yield _answer_error("empty_response")
                 return
             if turn_tool_calls and iteration < MAX_AGENT_ITERATIONS:
                 agent_tool_used = True
@@ -626,6 +617,10 @@ async def stream_ollama_response(
                 yield _answer_error("empty_response")
                 return
             break
+
+        if check_reply:
+            full_response_text = checked_reply(interaction_type, turn_content)
+            yield f"data: {json.dumps({'type': 'content', 'text': full_response_text})}\n\n"
 
         mood_updated = False
         if user_id is not None:

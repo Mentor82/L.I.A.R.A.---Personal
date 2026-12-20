@@ -6,6 +6,12 @@ Die Anzeige am Eingabefeld schätzt den Ton des Entwurfs. Im Kopfbereich des Cha
 
 Bei einer Eingabepause von 800 ms sendet der Chat den aktuellen Entwurf zur Analyse an den Server. Leere Eingaben und Texte über 5000 Zeichen überspringt er. Bei weiteren Eingaben oder beim Senden bricht der Client die Vorschau ab und verwirft veraltete Antworten. Der Analyzer speichert keine Entwürfe. Der frühere Endpunkt `/sentiment/history` liefert für ältere Clients eine leere Liste.
 
+### Bezug und Gesprächskontext
+
+„Ich bin genervt, aber nicht von dir“ benennt Ärger und schließt LIARA als Adressatin aus. Die Anzeige trennt das von direkter Kritik. Bei einem isolierten 😡 bleibt der Bezug offen. Der Textton kann negativ sein, während LIARA neutral reagiert. Das Emoji allein begründet weder Stress noch eine Freigabe.
+
+Bei mehrdeutigen Formulierungen wie „Du spinnst 😂“ berücksichtigt der Chat die letzten beiden Beiträge des aktuellen Austauschs im selben Konto und Chat. Ein vorheriger Scherz erlaubt einen lockeren Ton. Nach einem Hinweis auf Datenverlust reagiert LIARA ruhig und sachlich. Ohne erkennbaren Bezug bleibt der Stil neutral. Bei einer alleinstehenden Neckerei prüft LIARA vor der Ausgabe, ob die Antwort zum Kontext passt. Deutet sie die Neckerei nach einem Witz als Lob oder Beleidigung, ersetzt LIARA sie durch eine kurze selbstironische Antwort. Fehlt bei geschildertem Datenverlust die konkrete Rückfrage, fragt LIARA nach fehlenden Dateien und einer intakten Sicherung. Die Vorschau im Entwurf hat keinen Zugriff auf den Chatverlauf. Die Regeln erkennen ausgewählte Formulierungen und können Ironie oder indirekte Bezüge übersehen.
+
 ## 🎨 Verfügbare Moods
 
 ### 1. Neutral 😌
@@ -227,7 +233,7 @@ Der Streaming-Chat plant den Antwortstil anhand der aktuellen Nachricht. Er verw
 
 Der angemeldete Chat erwartet eine sichtbare Abschlussantwort. Eine erfolgreiche Werkzeugausführung allein genügt dafür nicht. Bleibt die abschließende Antwort leer, fehlt die Abschlussmeldung oder meldet der Anbieter ein erreichtes Ausgabelimit, erzeugt der Stream keinen erfolgreichen Chatabschluss und keinen neuen Stimmungseintrag. Eine schon ausgeführte Aktion kann dennoch wirksam sein. Vor einer Wiederholung das Ergebnis prüfen.
 
-Der Client erzeugt für jede neue Nachricht eine UUID als `turn_id`. Bei erneutem Versand derselben Nachricht müssen Sitzung und UUID gleich bleiben. Die automatische Token-Erneuerung verwendet denselben Request-Body. Das Backend zählt eine solche Nachricht pro Konto und Sitzung höchstens einmal im Stimmungsverlauf. Ohne UUID verwendet der Streaming-Generator die gespeicherte Nachrichten-ID, sofern vorhanden. Die Garantie umfasst ausschließlich die Stimmungsänderung. Sie verhindert keine erneute Ausführung von Werkzeugen oder zusätzliche Chatnachrichten.
+Der Client erzeugt für jede neue Nachricht eine UUID als `turn_id`. Bei erneutem Versand derselben Nachricht müssen Sitzung und UUID gleich bleiben. Die automatische Token-Erneuerung verwendet denselben Request-Body. Das Backend zählt eine solche Nachricht pro Konto und Sitzung höchstens einmal im Stimmungsverlauf. Ohne UUID verwendet der Streaming-Generator die gespeicherte Nachrichten-ID, sofern vorhanden. Bei bestehender Sitzung und UUID weist der angemeldete Streaming-Endpunkt parallele Anfragen mit derselben ID und bereits im Stimmungsverlauf abgeschlossene Nachrichten vor der Aktionsausführung mit HTTP 409 ab. Die Sperre gilt bis zum Streamende, maximal eine Stunde. Ohne Abschluss bleibt eine bereits ausgeführte Aktion möglich. Texte mit einer neuen ID bleiben eigenständige Nachrichten.
 
 Das Dashboard zeigt den letzten kontoweiten Zustand. Der Chat übernimmt ihn nur, wenn er aus derselben Sitzung stammt. Bei einem Wechsel startet der Antwortkontext neutral, auch bei der Rückkehr aus einem anderen aktiven Chat. Die Abweichung der Intensität vom Referenzwert 0,5 halbiert sich alle sechs Stunden. Nach 24 Stunden gilt der neutrale Ausgangszustand. Die Berechnung beim Lesen erzeugt keine Verlaufseinträge. Vor dem Start des geänderten Backends ist die Alembic-Migration `a12f4ed601ac` erforderlich.
 

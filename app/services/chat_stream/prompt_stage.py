@@ -205,14 +205,15 @@ def _build_agent_step_label(tool_name: str, arguments: Dict) -> str:
     return tool_name
 
 
-def load_canonical_history(db: Session, session_id: int, limit: int = HISTORY_TURNS_LIMIT) -> List[Dict]:
+def load_canonical_history(db: Session, session_id: int, *, user_id: int, limit: int = HISTORY_TURNS_LIMIT) -> List[Dict]:
     """Loads previous conversation turns ordered chronologically."""
     history_rows = db.execute(text("""
-        SELECT role, content FROM chat_messages
-        WHERE session_id = :session_id
-        ORDER BY timestamp DESC, id DESC
+        SELECT m.role, m.content FROM chat_messages m
+        JOIN chat_sessions s ON s.id = m.session_id
+        WHERE m.session_id = :session_id AND s.user_id = :user_id
+        ORDER BY m.timestamp DESC, m.id DESC
         LIMIT :limit
-    """), {'session_id': session_id, 'limit': limit}).all()
+    """), {'session_id': session_id, 'user_id': user_id, 'limit': limit}).all()
     return [{'role': row.role, 'content': row.content} for row in reversed(history_rows)]
 
 

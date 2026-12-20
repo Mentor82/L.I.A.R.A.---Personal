@@ -8,6 +8,8 @@ const interactions = {
   neutral: 'Sachlicher Austausch', task_completed: 'Aufgabe abgeschlossen',
   stressed_user: 'Hinweis auf Belastung', casual_chat: 'Lockeres Gespräch',
   work_focused: 'Arbeitsauftrag', seeking_help: 'Bitte um Hilfe',
+  not_addressed: 'Ärger ohne Bezug zu LIARA', unclear_emoji: 'Emoji mit unklarem Bezug',
+  incident_context: 'Hinweis auf Datenverlust', playful_reply: 'Neckerei nach einem Scherz',
   positive_feedback: 'Positives Feedback', negative_feedback: 'Kritisches Feedback',
 };
 

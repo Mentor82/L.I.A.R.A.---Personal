@@ -93,7 +93,7 @@ class EmotionMarkers:
             'hate', 'horrible', 'worst', 'disaster', 'miserable'
         ],
         'patterns': [
-            r'😭|😡|😢|💔|😠',
+            r'😭|😡|😢|💔|😠|🤬',
             r'\b(total|völlig|komplett)\s+(schlecht|mies|katastrophal)\b',
             r'\b(nie|niemals)\s+(wieder|mehr)\b'
         ],
@@ -167,6 +167,35 @@ class EmotionMarkers:
         ],
         'score': 0.0
     }
+
+
+_ANGER_ONLY = re.compile(r"(?=.*[😡😠🤬])[\s😡😠🤬!?.,…\ufe0f]+", re.S)
+_NOT_ADDRESSED = re.compile(
+    r"\bich bin\s+(?:(?:gerade|heute|echt|wirklich|total|sehr|ziemlich|so)\s+){0,3}"
+    r"(?:genervt|frustriert|sauer|wütend|enttäuscht)\b"
+    r"[\s,.!–—-]+(?:(?:aber|nur|doch)\s+)?(?:nicht|keineswegs)\s+"
+    r"(?:von|auf|wegen|über|mit)\s+(?:dir|dich)\b(?!\s+(?:allein|selbst|persönlich))"
+    r"|\bich bin\s+nicht\s+(?:von dir|auf dich|wegen dir|über dich)\s+"
+    r"(?:genervt|frustriert|sauer|wütend|enttäuscht)\b", re.I)
+
+UNCLEAR_EMOJI_PROMPT = (
+    "Anlass und Adressat des Emojis sind unklar. Antworte ausschließlich mit einer "
+    "kurzen, offenen Frage zum Bezug des Emojis, etwa „Worauf beziehst du dich damit?“ "
+    "Keine Einleitung, keine Aussage oder Vermutung über Gefühle, keine Aktion."
+)
+NOT_ADDRESSED_PROMPT = (
+    "Antworte ruhig und respektvoll. Der geäußerte Ärger richtet sich ausdrücklich "
+    "nicht gegen dich. Vermeide Rechtfertigungen und bleib beim Anliegen."
+)
+
+
+def tone_signal(text: str) -> str | None:
+    """Classify a cue in already filtered speaker text, without guessing its cause."""
+    if _ANGER_ONLY.fullmatch(text):
+        return "unclear_emoji"
+    if _NOT_ADDRESSED.search(text):
+        return "not_addressed"
+    return None
 
 
 class SentimentAnalyzer:
@@ -255,6 +284,7 @@ class SentimentAnalyzer:
 
         return {
             'category': category.value,
+            'signal': tone_signal(text),
             'score': round(sentiment_score, 2),
             'confidence': round(category_data['confidence'], 2),
             'indicators': category_data['found_indicators'],
@@ -326,6 +356,10 @@ class SentimentAnalyzer:
         Returns:
             Empfohlener MoodState (als String)
         """
+        if sentiment_result.get('signal') == 'unclear_emoji':
+            return 'neutral'
+        if sentiment_result.get('signal') == 'not_addressed':
+            return 'calm'
         category = sentiment_result['category']
         
         mood_mapping = {
@@ -351,6 +385,10 @@ class SentimentAnalyzer:
         Returns:
             Modifier-String für System-Prompt
         """
+        if sentiment_result.get("signal") == "unclear_emoji":
+            return UNCLEAR_EMOJI_PROMPT
+        if sentiment_result.get("signal") == "not_addressed":
+            return NOT_ADDRESSED_PROMPT
         return {
             "very_positive": "Antworte motivierend und freundlich.",
             "positive": "Bleibe freundlich und positiv.",

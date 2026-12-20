@@ -42,3 +42,12 @@ test('blank, oversized and cancelled drafts never leave the browser', async t =>
   await new Promise(done => setTimeout(done, 10));
   assert.equal(request.mock.callCount(), 0);
 });
+
+test('unclear emoji and explicitly unrelated frustration have distinct labels', () => {
+  const emoji = formatSentiment({ category: 'very_negative', score: -0.5, signal: 'unclear_emoji' });
+  assert.equal(emoji.categoryText, 'Bezug unklar');
+  assert.equal(interactionLabel('unclear_emoji'), 'Emoji mit unklarem Bezug');
+  const unrelated = formatSentiment({ category: 'negative', score: -0.5, signal: 'not_addressed' });
+  assert.equal(unrelated.categoryText, interactionLabel('not_addressed'));
+  assert.equal(interactionLabel('incident_context'), 'Hinweis auf Datenverlust');
+});

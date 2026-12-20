@@ -293,3 +293,80 @@ async def test_whitespace_is_not_saved_as_interrupted_answer(stream_environment)
             conversation_history=[], session_lock=stream_environment.mock_lock)])
     assert events[-1]["error"]["error_type"] == "empty_response"
     persist.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id,expected", [(41, "playful"), (42, "calm"), (43, "neutral")])
+async def test_context_is_loaded_before_tone_and_scoped_to_owner(stream_environment, session_id, expected):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from services.chat_stream import generator_stage as stage
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as db:
+        db.execute(text("CREATE TABLE chat_sessions (id INTEGER, user_id INTEGER)"))
+        db.execute(text("CREATE TABLE chat_messages (id INTEGER, session_id INTEGER, role TEXT, content TEXT, timestamp INTEGER)"))
+        db.execute(text("INSERT INTO chat_sessions VALUES (41,1),(42,1),(43,2)"))
+        db.execute(text("""INSERT INTO chat_messages VALUES
+            (1,41,'assistant','Das war ein freundlicher Scherz 😂',1),
+            (2,42,'assistant','Es gab wiederholt Datenverlust.',1),
+            (3,43,'assistant','Es gab wiederholt Datenverlust.',1)"""))
+    prompts = []
+
+    async def stream(model, messages, *args, **kwargs):
+        prompts.append(messages[0]["content"])
+        yield "content", "Antwort"
+
+    provider = MagicMock()
+    provider.chat_stream = stream
+    config = MagicMock()
+    config.get_max_tokens.return_value = 256
+    with patch.object(router, "get_config_service", return_value=config), \
+         patch.object(stage, "SessionLocal", sessionmaker(engine)), \
+         patch.object(stage, "get_linep_provider", return_value=provider), \
+         patch.object(stage, "persist_assistant_turn", return_value=77) as persist, \
+         patch("services.chat_stream.request_stage.load_structured_session_state", return_value=None):
+        events = decode([line async for line in stream_ollama_response(
+            "Du spinnst 😂", user_id=1, session_id=session_id, user_message_id=7,
+            memory_enabled=False, session_lock=stream_environment.mock_lock)])
+    assert events[0]["mood"] == expected
+    assert any(event["type"] == "done" for event in events), events[-1]
+    assert ("geschilderten Datenverlust" in prompts[0]) == (expected == "calm")
+    reply = "".join(e["text"] for e in events if e["type"] == "content")
+    assert reply == persist.call_args.kwargs["full_response_text"]
+    if expected == "calm":
+        assert "Datenverlust" in reply and "Antwort" not in reply
+    else:
+        assert reply == "Antwort"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("in_flight,completed", [(True, False), (False, True), (False, False)])
+def test_reserve_stream_turn_before_actions(in_flight, completed):
+    from types import SimpleNamespace
+    from contextlib import contextmanager
+    request = router.StreamChatRequest(message="Danke", session_id=42,
+                                       turn_id="b514d592-6dd1-4897-9209-c69a6430ecef")
+    db = MagicMock()
+    query = db.query.return_value.filter_by
+    query.return_value.first.return_value = (1,) if completed else None
+    with patch.object(router, "get_redis_service") as service:
+        create_lock = service.return_value.client.lock
+        lock = create_lock.return_value
+        lock.acquire.return_value = not in_flight
+        reservation = contextmanager(router.reserve_stream_turn)(request, SimpleNamespace(id=7), db)
+        if in_flight or completed:
+            with pytest.raises(router.HTTPException) as exc:
+                with reservation:
+                    pytest.fail("duplicate reached action handling")
+            assert exc.value.status_code == 409
+        else:
+            with reservation:
+                lock.release.assert_not_called()
+        assert create_lock.call_args.args[0] == f"chat_turn:7:42:{request.turn_id}"
+        if in_flight:
+            lock.release.assert_not_called()
+            query.assert_not_called()
+        else:
+            query.assert_called_once_with(user_id=7, session_id=42, turn_key=f"turn:{request.turn_id}")
+            lock.release.assert_called_once()

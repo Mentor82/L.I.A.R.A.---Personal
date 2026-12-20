@@ -103,7 +103,38 @@ class ChatError(BaseModel):
     suggestion: Optional[str] = None
 
 
-@router.post("/stream")
+def reserve_stream_turn(
+    request: StreamChatRequest,
+    current_user: User = Depends(require_active_user),
+    db: Session = Depends(get_db),
+):
+    """Reject concurrent and completed retries before actions or message inserts."""
+    if request.turn_id is None or request.session_id is None:
+        yield
+        return
+
+    # Independent of the generation lock: the router can run actions before
+    # the generator starts. FastAPI holds this dependency until the SSE closes.
+    key = f"chat_turn:{current_user.id}:{request.session_id}:{request.turn_id}"
+    try:
+        lock = get_redis_service().client.lock(key, timeout=3600, thread_local=False)
+        acquired = lock.acquire(blocking=False)
+    except Exception as exc:
+        raise HTTPException(503, "Nachrichtenabgleich vorübergehend nicht verfügbar.") from exc
+    if not acquired:
+        raise HTTPException(409, "Diese Nachricht wird bereits verarbeitet.")
+    try:
+        if db.query(MoodHistoryEntry.id).filter_by(
+            user_id=current_user.id, session_id=request.session_id,
+            turn_key=f"turn:{request.turn_id}",
+        ).first() is not None:
+            raise HTTPException(409, "Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu.")
+        yield
+    finally:
+        _release_session_lock(lock)
+
+
+@router.post("/stream", dependencies=[Depends(reserve_stream_turn)])
 async def stream_chat(
     request: StreamChatRequest,
     current_user: User = Depends(require_active_user),

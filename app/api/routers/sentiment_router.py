@@ -8,7 +8,7 @@ Version: 1.0
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from liara_engine.memory.mood_system import MoodSystem, INTERACTION_MOOD_MAP, MOOD_PROMPTS
+from liara_engine.memory.mood_system import MoodSystem
 from liara_engine.nlp.sentiment_analyzer import (
     get_sentiment_analyzer,
     SentimentCategory
@@ -27,6 +27,11 @@ class SentimentAnalyzeRequest(BaseModel):
 class SentimentBatchRequest(BaseModel):
     """Request für Batch-Analyse mehrerer Texte."""
     texts: list[str] = Field(..., max_length=10)
+
+
+def _response_plan(message: str):
+    kind = MoodSystem.detect_interaction_type(message)
+    return MoodSystem.response_snapshot({"mood": "neutral"}, kind)
 
 
 @router.post("/analyze")
@@ -56,9 +61,9 @@ def analyze_sentiment(request: SentimentAnalyzeRequest):
     
     # Füge optionale Mood-Empfehlung hinzu
     if request.include_mood_recommendation:
-        target = INTERACTION_MOOD_MAP[MoodSystem.detect_interaction_type(request.text)]
-        result['recommended_mood'] = target.value
-        result['response_modifier'] = MOOD_PROMPTS[target]
+        plan = _response_plan(request.text)
+        result['recommended_mood'] = plan["mood"]
+        result['response_modifier'] = plan["modifier"]
     
     return result
 
@@ -147,13 +152,11 @@ def get_mood_recommendation(request: SentimentAnalyzeRequest):
     sentiment = analyzer.analyze_sentiment(request.text)
     
     # Empfehle Mood
-    target = INTERACTION_MOOD_MAP[MoodSystem.detect_interaction_type(request.text)]
-    recommended_mood = target.value
-    response_modifier = MOOD_PROMPTS[target]
+    plan = _response_plan(request.text)
     
     return {
         'sentiment': sentiment,
-        'recommended_mood': recommended_mood,
-        'response_modifier': response_modifier,
+        'recommended_mood': plan['mood'],
+        'response_modifier': plan['modifier'],
         'usage_hint': 'Füge response_modifier zum System-Prompt hinzu für emotionale Anpassung'
     }

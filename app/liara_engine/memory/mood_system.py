@@ -20,7 +20,10 @@ from sqlalchemy import text
 
 from core.database import SessionLocal
 from api.models.mood_state import UserMoodState, MoodHistoryEntry
-from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer, SentimentCategory, speaker_text
+from liara_engine.nlp.sentiment_analyzer import (
+    get_sentiment_analyzer, SentimentCategory, speaker_text, tone_signal,
+    NOT_ADDRESSED_PROMPT, UNCLEAR_EMOJI_PROMPT,
+)
 
 
 class MoodState(str, Enum):
@@ -45,6 +48,10 @@ class InteractionType(str, Enum):
     SEEKING_HELP = "seeking_help"
     POSITIVE_FEEDBACK = "positive_feedback"
     NEGATIVE_FEEDBACK = "negative_feedback"
+    NOT_ADDRESSED = "not_addressed"
+    UNCLEAR_EMOJI = "unclear_emoji"
+    INCIDENT_CONTEXT = "incident_context"
+    PLAYFUL_REPLY = "playful_reply"
 
 
 # Mood → Trait Intensity Mapping
@@ -69,6 +76,10 @@ INTERACTION_MOOD_MAP = {
     InteractionType.SEEKING_HELP: MoodState.SUPPORTIVE,
     InteractionType.POSITIVE_FEEDBACK: MoodState.ENERGETIC,
     InteractionType.NEGATIVE_FEEDBACK: MoodState.CALM,
+    InteractionType.NOT_ADDRESSED: MoodState.CALM,
+    InteractionType.UNCLEAR_EMOJI: MoodState.NEUTRAL,
+    InteractionType.INCIDENT_CONTEXT: MoodState.CALM,
+    InteractionType.PLAYFUL_REPLY: MoodState.PLAYFUL,
 }
 
 MOOD_PROMPTS = {
@@ -77,8 +88,80 @@ MOOD_PROMPTS = {
     MoodState.CALM: "Antworte ruhig, respektvoll und ohne Witze. Gehe auf das konkrete Anliegen ein.",
     MoodState.SUPPORTIVE: "Antworte einfühlsam und konkret. Bearbeite die Aufgabe und vermeide Annahmen über Gefühle.",
     MoodState.FOCUSED: "Antworte sachlich, konzentriert und ohne Abschweifungen.",
-    MoodState.PLAYFUL: "Sei humorvoll und kreativ. Zeige mehr Verspieltheit.",
+    MoodState.PLAYFUL: "Sei humorvoll und kreativ. Greife einen Scherz locker auf.",
 }
+
+_RESPONSE_HINTS = {
+    InteractionType.NOT_ADDRESSED: NOT_ADDRESSED_PROMPT,
+    InteractionType.PLAYFUL_REPLY: (
+        "Antworte auf die Neckerei ausschließlich mit einer kurzen selbstironischen "
+        "Pointe zum vorherigen Witz. Genau ein Satz, etwa „Mein Humor läuft noch in "
+        "der Betaversion. 😄“ Kein Dank, keine Wertung als Lob oder Beleidigung, keine Rückfrage."
+    ),
+    InteractionType.UNCLEAR_EMOJI: UNCLEAR_EMOJI_PROMPT,
+    InteractionType.INCIDENT_CONTEXT: (
+        "Greife den geschilderten Datenverlust ausdrücklich auf. Frage konkret nach den "
+        "fehlenden Dateien oder der letzten intakten Sicherung. Beispiel: „Welche Dateien "
+        "fehlen dir seit dem Datenverlust?“ Ein bis zwei kurze Sätze "
+        "in der Du-Form. Keine Annahmen über Gefühle, keine Witze oder Rechtfertigungen. "
+        "Keine Änderungen ausführen oder eine erfolgreiche Wiederherstellung behaupten."
+    ),
+}
+
+_TEASING = re.compile(r"\b(?:du spinnst|spinnst du|du bist (?:ja )?verrückt)\b")
+_LOSS = re.compile(r"\bdatenverlust\b|\b(?:daten|dateien|notizen|einträge)\b.{0,45}"
+                   r"\b(?:verloren|verschwunden|gelöscht|weg)\b")
+_NO_LOSS = re.compile(r"\b(?:kein(?:en)?|ohne)\s+datenverlust\b|\bkeine\s+(?:daten|dateien|notizen|einträge)\b"
+                      r"|\bnicht\s+(?:verloren|verschwunden|gelöscht|weg)\b"
+                      r"|\b(?:alles|alle daten)\s+(?:wieder\s+)?(?:da|wiederhergestellt)\b")
+_JOKE = re.compile(r"\b(?:witz|witze|scherz|wortspiel|pointe|gewitzelt|gescherzt)\b")
+
+
+_BARE_TEASING = re.compile(
+    r"(?:[😂😄😉🤣\s]+)?(?:du spinnst|spinnst du|du bist (?:ja )?verrückt)[😂😄😉🤣\s!?.…️]*", re.I
+)
+
+
+def needs_reply_check(message, interaction):
+    """Only a standalone reaction, never a follow-up request or quoted example."""
+    return interaction in (InteractionType.PLAYFUL_REPLY, InteractionType.INCIDENT_CONTEXT) and bool(
+        _BARE_TEASING.fullmatch(message)
+    )
+
+
+def checked_reply(interaction, answer):
+    """Keep the original reply unless it misses the narrow response contract."""
+    if not answer or not answer.strip():
+        return answer
+    text = answer.casefold()
+    if interaction == InteractionType.INCIDENT_CONTEXT:
+        concrete = re.search(r"\b(?:datei\w*|daten\w*|backup\w*|sicherung\w*|wiederherstell\w*)\b", text)
+        if not concrete or "?" not in text or re.search(r"[😂🤣😉😊😄]|du spinnst|scherz", text):
+            return "Welche Dateien fehlen dir nach dem Datenverlust, und gibt es noch eine intakte Sicherung?"
+    if interaction == InteractionType.PLAYFUL_REPLY and re.search(
+        r"\b(?:dank\w*|lob|kompliment\w*|beleidig\w*|unhöflich|respektlos)\b", text
+    ):
+        return "Mein Humor läuft wohl noch in der Betaversion. 😄"
+    return answer
+
+
+def _teasing_context(history):
+    """Use only the last exchange. Assistant emojis are not user feedback."""
+    joke = False
+    for entry in reversed((history or [])[-2:]):
+        if entry.get("role") not in {"assistant", "user"}:
+            continue
+        previous = speaker_text((entry.get("content") or "")[:2000]).casefold()
+        if _NO_LOSS.search(previous):
+            break
+        if _LOSS.search(previous):
+            return InteractionType.INCIDENT_CONTEXT
+        if _JOKE.search(previous) and not re.search(r"\b(?:kein|keine|ohne)\s+(?:witz|witze|scherz)\b", previous):
+            joke = True
+        if entry["role"] == "user":
+            break
+    return InteractionType.PLAYFUL_REPLY if joke else InteractionType.NEUTRAL
+
 
 DEFAULT_MOOD = MoodState.NEUTRAL
 DEFAULT_INTENSITY = 0.5
@@ -187,7 +270,7 @@ class MoodSystem:
             return snapshot
         target, intensity, confidence = MoodSystem._transition(
             MoodState(snapshot["mood"]), interaction_type, intensity)
-        return {**snapshot, "mood": target.value, "modifier": MOOD_PROMPTS[target],
+        return {**snapshot, "mood": target.value, "modifier": _RESPONSE_HINTS.get(interaction_type, MOOD_PROMPTS[target]),
                 "intensity": intensity, "confidence": confidence}
 
     def update_mood(self, interaction_type: InteractionType, intensity: float = 0.5, *, turn_key: str | None = None) -> MoodState:
@@ -346,7 +429,11 @@ class MoodSystem:
             db.close()
 
     @staticmethod
-    def detect_interaction_type(message: str) -> InteractionType:
+    def needs_context(message: str) -> bool:
+        return bool(_TEASING.search(speaker_text(message).casefold()))
+
+    @staticmethod
+    def detect_interaction_type(message: str, history=None) -> InteractionType:
         """Choose LIARA's response style, not a diagnosis of the speaker."""
         text = speaker_text(message).casefold()
         if not text:
@@ -357,6 +444,11 @@ class MoodSystem:
             return InteractionType.REQUEST_CALM
         if re.search(r"\b(?:server|build|dienst|system)\b.{0,50}\b(?:ausgefallen|fehlgeschlagen|abgestürzt)\b", text):
             return InteractionType.WORK_FOCUSED
+        signal = tone_signal(text)
+        if signal:
+            return InteractionType(signal)
+        if _TEASING.search(text) and _LOSS.search(text) and not _NO_LOSS.search(text):
+            return InteractionType.INCIDENT_CONTEXT
         category = get_sentiment_analyzer().analyze_sentiment(message)["category"]
         if category in (SentimentCategory.ANXIOUS, SentimentCategory.VERY_NEGATIVE):
             return InteractionType.STRESSED_USER
@@ -370,6 +462,8 @@ class MoodSystem:
             return InteractionType.TASK_COMPLETED
         if re.search(r"\b(?:meeting|deadline|projekt|code|review|debuggen|deploye?|implementiere?|analysiere?|prüfe?|test durchführen)\b", text):
             return InteractionType.WORK_FOCUSED
+        if _TEASING.search(text):
+            return _teasing_context(history)
         if category in (SentimentCategory.VERY_POSITIVE, SentimentCategory.POSITIVE, SentimentCategory.EXCITED):
             return InteractionType.POSITIVE_FEEDBACK
         if re.search(r"\b(?:hallo|hi|hey|moin|guten morgen|witz|haha|hihi|lol)\b|[;:]-?[)d]|[😉😂😄]", text):

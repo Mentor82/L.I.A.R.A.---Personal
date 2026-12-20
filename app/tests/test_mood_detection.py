@@ -163,3 +163,80 @@ def test_elapsed_time_and_new_session_are_independent(local_moods):
     assert chat.get_mood_status()["last_interaction"] is None
     assert chat.get_trait_modifiers() == mood.default_mood_snapshot()["trait_modifiers"]
     assert chat.count_history() == 1
+
+
+@pytest.mark.parametrize("message,kind,target", [
+    ("Ich bin genervt, aber nicht von dir.", "not_addressed", "calm"),
+    ("Ich bin echt sauer – aber nicht auf dich!", "not_addressed", "calm"),
+    ("Ich bin von dir genervt.", "negative_feedback", "calm"),
+    ("Ich bin nicht genervt.", "neutral", "neutral"),
+    ("Sie sagte: „Ich bin genervt, aber nicht von dir.“", "neutral", "neutral"),
+    ("😡", "unclear_emoji", "neutral"),
+    ("😡 😠!!", "unclear_emoji", "neutral"),
+    ("😡 Bitte sachlich bleiben.", "request_factual", "focused"),
+    ("Ich bin sehr gestresst 😡", "stressed_user", "supportive"),
+    ("Notiz: 😡", "neutral", "neutral"),
+    ("Du spinnst 😂", "neutral", "neutral"),
+])
+def test_address_and_ambiguity(message, kind, target):
+    actual = mood.MoodSystem.detect_interaction_type(message)
+    assert actual.value == kind
+    intensity = mood.MoodSystem.chat_intensity(message, actual)
+    response = mood.MoodSystem.response_snapshot({"mood": "playful"}, actual, intensity)
+    assert response["mood"] == target
+    if kind == "unclear_emoji":
+        assert intensity == .35 and "unklar" in response["modifier"]
+        assert "offenen Frage" in response["modifier"]
+    if kind == "not_addressed":
+        assert "nicht gegen dich" in response["modifier"]
+
+
+@pytest.mark.parametrize("message,signal", [
+    ("😡", "unclear_emoji"), ("Ich bin genervt, aber nicht von dir.", "not_addressed")
+])
+def test_draft_signal_also_without_recommendation(message, signal):
+    from api.routers.sentiment_router import SentimentAnalyzeRequest, analyze_sentiment
+    preview = analyze_sentiment(SentimentAnalyzeRequest(text=message, include_mood_recommendation=False))
+    assert preview["signal"] == signal and preview["score"] < 0
+    assert "recommended_mood" not in preview
+    from api.routers.sentiment_router import get_mood_recommendation
+    full = analyze_sentiment(SentimentAnalyzeRequest(text=message))
+    recommendation = get_mood_recommendation(SentimentAnalyzeRequest(text=message))
+    for key in ("recommended_mood", "response_modifier"):
+        assert full[key] == recommendation[key]
+    analyzer = get_sentiment_analyzer()
+    assert full["recommended_mood"] == analyzer.get_recommended_mood(preview)
+    assert full["response_modifier"] == analyzer.get_response_modifier(preview)
+
+
+@pytest.mark.parametrize("previous,expected", [
+    (["Das war ein freundlicher Scherz 😂"], "playful_reply"),
+    (["Es gab wiederholt Datenverlust."], "incident_context"),
+    (["Meine Daten sind wieder weg.", "Das war ein Scherz 😂"], "incident_context"),
+    (["Es gab keinen Datenverlust."], "neutral"),
+    (["Die Daten sind nicht verloren."], "neutral"),
+    (["„Wiederholter Datenverlust“"], "neutral"),
+    (["😂"], "neutral"),
+    (["Das ist kein Witz."], "neutral"),
+    (["Datenverlust", "Wie spät ist es?", "Zwölf Uhr."], "neutral"),
+])
+def test_ambiguous_teasing_uses_last_exchange_only(previous, expected):
+    history = [{"role": "assistant" if i % 2 == 0 else "user", "content": value}
+               for i, value in enumerate(reversed(previous))][::-1]
+    detect = mood.MoodSystem.detect_interaction_type
+    assert detect("Du spinnst 😂", history).value == expected
+    assert detect("Du spinnst 😂 Bitte sachlich bleiben.", history).value == "request_factual"
+    assert detect("Du spinnst 😂").value == "neutral"
+
+
+def test_teasing_checks_are_narrow_and_preserve_good_or_missing_answers():
+    joke = mood.InteractionType.PLAYFUL_REPLY
+    incident = mood.InteractionType.INCIDENT_CONTEXT
+    assert mood.needs_reply_check("Du spinnst 😂", joke)
+    assert not mood.needs_reply_check("Du spinnst 😂 Wie spät ist es?", incident)
+    assert not mood.needs_reply_check("Du spinnst 😂", mood.InteractionType.NEUTRAL)
+    assert "Danke" not in mood.checked_reply(joke, "Haha, danke für das Lob!").title()
+    assert mood.checked_reply(joke, "Mein Humor hat WLAN.") == "Mein Humor hat WLAN."
+    assert "Dateien" in mood.checked_reply(incident, "Wie kann ich dir helfen?")
+    assert mood.checked_reply(incident, "Welche Dateien fehlen dir?") == "Welche Dateien fehlen dir?"
+    assert mood.checked_reply(incident, "  ") == "  "

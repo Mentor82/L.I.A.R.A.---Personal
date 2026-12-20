@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { chatAPI, moodAPI } from '../services/api';
 import { chatArchiveAPI } from '../services/chatArchiveService';
 import { getChatSessions, createChatSession, getSessionMessages, deleteChatSession, updateMessageTaskItem } from '../services/chatService';
+import { replyUpdate } from '../utils/streamReply';
 import { streamChatSSE } from '../services/sseClient';
 import WebSearchResults from './WebSearchResults';
 import MarkdownMessage from './MarkdownMessage';
@@ -470,16 +471,7 @@ function Chat() {
     const updateAssistantMessage = (patch) => {
       setLoading(false);
       liaraMessage = { ...liaraMessage, ...patch };
-      setChatSessions(prev => prev.map(session => {
-        if (session.id !== activeSessionId) return session;
-        const msgIndex = session.messages.findIndex(m => m.id === assistantMessageId);
-        if (msgIndex === -1) {
-          return { ...session, messages: [...session.messages, liaraMessage] };
-        }
-        const nextMessages = [...session.messages];
-        nextMessages[msgIndex] = liaraMessage;
-        return { ...session, messages: nextMessages };
-      }));
+      setChatSessions(replyUpdate(activeSessionId, assistantMessageId, liaraMessage));
     };
 
     try {

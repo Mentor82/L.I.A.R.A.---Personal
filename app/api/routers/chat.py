@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
-from liara_engine.memory.mood_system import MoodSystem
+from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
 from services.chat_model_info import (
     estimate_ram_needed,
     recommended_for_system,
@@ -659,7 +659,13 @@ async def chat_with_liara(
         
         # 3. Mood-Detection und Update (per-user, DB-backed)
         mood_system = MoodSystem(current_user.id, session_id=request.session_id)
-        interaction_type = MoodSystem.detect_interaction_type(request.message)
+        history = None
+        if request.session_id and MoodSystem.needs_context(request.message):
+            from services.chat_stream.prompt_stage import load_canonical_history
+            history = load_canonical_history(
+                request_db, request.session_id, user_id=current_user.id, limit=2
+            )
+        interaction_type = MoodSystem.detect_interaction_type(request.message, history=history)
         intensity = MoodSystem.chat_intensity(request.message, interaction_type)
 
         def finish_mood(answer):
@@ -822,6 +828,8 @@ async def chat_with_liara(
                 custom_system_prompt=combined_prompt
             )
         
+        if not request.context and not tool_result and needs_reply_check(request.message, interaction_type):
+            response_text = checked_reply(interaction_type, response_text)
         new_mood = finish_mood(response_text)
         # Mirko Debug Logging
         if should_log_for_user(current_user.username):

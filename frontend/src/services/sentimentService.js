@@ -175,9 +175,11 @@ export function formatSentiment(sentiment) {
   if (!sentiment) return null;
   
   return {
-    emoji: SENTIMENT_EMOJIS[sentiment.category] || '😐',
+    emoji: sentiment.signal === 'unclear_emoji' ? '😡' : SENTIMENT_EMOJIS[sentiment.category] || '😐',
     color: SENTIMENT_COLORS[sentiment.category] || '#94a3b8',
     categoryText: ({
+      unclear_emoji: 'Bezug unklar', not_addressed: 'Ärger ohne Bezug zu LIARA',
+    })[sentiment.signal] ?? ({
       very_positive: 'Sehr positiv', positive: 'Positiv', neutral: 'Neutral',
       negative: 'Kritisch', very_negative: 'Sehr negativ', anxious: 'Angespannt',
       excited: 'Begeistert', confused: 'Unsicher',
