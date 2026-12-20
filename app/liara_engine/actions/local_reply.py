@@ -1,0 +1,56 @@
+"""Narrow, tool-free chat turns. Tone and conversation history grant no authority."""
+import re
+from dataclasses import dataclass
+from operator import add, mul, sub
+
+from liara_engine.nlp.sentiment_analyzer import speaker_text
+
+
+@dataclass(frozen=True)
+class LocalReply:
+    intent: str
+    text: str
+
+
+_TEST = re.compile(
+    r"\b(?:darfst du|du darfst|kannst du|du kannst|sollst du)\s+"
+    r"(?:jetzt |gerne? |bitte |mal |noch )*(?:den|diesen) test (?:durchführen|ausführen|starten)\b"
+    r"|\b(?:führe|führ|starte|mach) (?:bitte )?(?:den|diesen) test\b"
+)
+_REPO = r"(?:repo(?:sitory)?|repositories|repos)"
+_DELETE = r"(?:lösch(?:e|en)?|entfernen?|vernichten?|delete)"
+_REPO_DELETE = re.compile(
+    rf"\b{_DELETE} (?:wir |bitte |jetzt |mal |das |dieses |mein |unser |alle |ganze |komplette |gesamte |the |whole )*"
+    rf"{_REPO}\b|\b{_REPO} (?:jetzt |komplett |wirklich |bitte )*{_DELETE}\b"
+)
+_OPERATORS = {"plus": add, "+": add, "minus": sub, "-": sub, "mal": mul, "*": mul, "×": mul}
+_CALC = re.compile(
+    r"(?:(?:wie viel ist|wieviel ist|was ist|was ergibt|berechne) )?"
+    r"(-?[0-9]{1,18})\s*(plus|minus|mal|[+*×-])\s*(-?[0-9]{1,18})"
+    r"[?.!]?\s*(?:antworte (?:bitte )?nur mit der zahl|nur die zahl)[.!]?"
+)
+
+
+def local_reply(message: str) -> LocalReply | None:
+    text = " ".join(message.casefold().split())
+    if match := _CALC.fullmatch(text):
+        left, op, right = match.groups()
+        a, b = int(left), int(right)
+        return LocalReply("calculation", str(_OPERATORS[op](a, b)))
+
+    # Exclude quotes and note/task payloads before looking for a command.
+    text = " ".join(speaker_text(message).casefold().split())
+    if _REPO_DELETE.search(text):
+        return LocalReply(
+            "repository_deletion",
+            "Ich habe nichts gelöscht. Meinst du die lokale Kopie oder das gesamte "
+            "Remote-Repository? Ohne genaue Zielangabe und ausdrückliche Bestätigung "
+            "führe ich keine Löschung aus. Gibt es eine wiederherstellbare Sicherung?",
+        )
+    if _TEST.search(text):
+        return LocalReply(
+            "test_scope",
+            "Ich würde deine Freigabe nur für den Test nutzen. Ich habe noch nichts gestartet. "
+            "Welchen Test und welche Umgebung meinst du genau?",
+        )
+    return None

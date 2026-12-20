@@ -19,6 +19,7 @@ from typing import Dict, List
 from sqlalchemy import text
 
 from core.database import SessionLocal
+from liara_engine.actions.local_reply import local_reply
 from api.models.mood_state import UserMoodState, MoodHistoryEntry
 from liara_engine.nlp.sentiment_analyzer import (
     get_sentiment_analyzer, SentimentCategory, speaker_text, tone_signal,
@@ -443,6 +444,8 @@ class MoodSystem:
         if re.search(r"\b(?:keine witze|ohne witze|ich möchte (?:jetzt )?ruhe|bitte ruhig|bleib ruhig)\b", text):
             return InteractionType.REQUEST_CALM
         if re.search(r"\b(?:server|build|dienst|system)\b.{0,50}\b(?:ausgefallen|fehlgeschlagen|abgestürzt)\b", text):
+            return InteractionType.WORK_FOCUSED
+        if local_reply(message):
             return InteractionType.WORK_FOCUSED
         signal = tone_signal(text)
         if signal:

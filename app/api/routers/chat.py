@@ -25,6 +25,7 @@ from services.chat_model_info import (
     supports_gpu,
 )
 from core.gpu_detection import get_gpu_detector
+from liara_engine.actions.local_reply import local_reply
 from liara_engine.actions.intent_detector import get_intent_detector
 from liara_engine.actions.action_executor import ActionExecutor
 from liara_engine.actions.health_check import check_system_health, HEALTH_CHECK_KEYWORDS
@@ -519,9 +520,10 @@ async def chat_with_liara(
         )
     
     try:
+        direct = local_reply(request.message)
         detector = get_intent_detector()
-        intent = detector.detect(request.message)
-        if detector.is_image_request(request.message, intent):
+        intent = None if direct else detector.detect(request.message)
+        if not direct and detector.is_image_request(request.message, intent):
             image_service = get_image_generation_service()
             
             if not image_service.is_enabled():
@@ -571,7 +573,7 @@ async def chat_with_liara(
         health_component = None
         
         # Prüfe auf Health Check Keywords
-        if not intent and any(keyword in message_lower for keyword in HEALTH_CHECK_KEYWORDS):
+        if not direct and not intent and any(keyword in message_lower for keyword in HEALTH_CHECK_KEYWORDS):
             # Prüfe Admin-Rechte
             from api.models.base_models import UserRole
             if current_user.role != UserRole.ADMIN:
@@ -676,6 +678,14 @@ async def chat_with_liara(
                 turn_key=f"turn:{request.turn_id}" if request.turn_id else None,
             )
         
+        if direct:
+            new_mood = finish_mood(direct.text)
+            if request.session_id:
+                persist_chat_turn(request_db, request.session_id, current_user.id, request.message,
+                                  direct.text, model="local", mood=new_mood.value)
+            return ChatResponse(response=direct.text, model_used="local",
+                                intent=direct.intent, mood=new_mood.value)
+
         # 4. Bestätigung oder Rückfrage direkt an den Nutzer zurückgeben
         if action_result and (action_result.get('success') or action_result.get('needs_clarification')):
             new_mood = finish_mood(action_result.get('message'))

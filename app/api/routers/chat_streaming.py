@@ -28,6 +28,7 @@ from core.mirko_logger import get_mirko_logger, should_log_for_user
 from api.models.base_models import User
 from api.models.mood_state import MoodHistoryEntry
 from liara_engine.actions.action_executor import ActionExecutor
+from liara_engine.actions.local_reply import local_reply
 from liara_engine.actions.intent_detector import get_intent_detector
 from liara_engine.actions.note_intent import note_intent
 from liara_engine.actions.task_intent import task_intent
@@ -151,7 +152,9 @@ async def stream_chat(
 
     user_prefs = get_user_preferences(db, current_user.id)
 
-    if request.session_id and user_prefs['memory_enabled']:
+    # A scoped request (even one starting with "Okay") is not a rating.
+    direct = local_reply(request.message)
+    if not direct and request.session_id and user_prefs['memory_enabled']:
         try:
             neo4j_outcome = get_neo4j_service()
             last_assistant_id = neo4j_outcome.get_last_assistant_message_id(current_user.id, request.session_id)
@@ -185,12 +188,12 @@ async def stream_chat(
     action_intent = None
     action_result = None
 
-    if needs_web_search:
+    if not direct and needs_web_search:
         search_intent = get_embedding_service().detect_intent(request.message)
 
-    if needs_action_check or note_intent(request.message):
+    if not direct and (needs_action_check or note_intent(request.message)):
         action_intent = get_intent_detector().detect(request.message)
-    else:
+    elif not direct:
         action_intent = task_intent(request.message)
 
     if action_intent:
@@ -219,12 +222,12 @@ async def stream_chat(
                 action_result = await executor.execute_list_notes(current_user.id, request.message)
 
     enhanced_context = request.context or ""
-    location_context = get_location_context(db, current_user.id)
+    location_context = None if direct else get_location_context(db, current_user.id)
     if location_context:
         enhanced_context += location_context
 
     relevant_concepts = None
-    if user_prefs['memory_enabled']:
+    if not direct and user_prefs['memory_enabled']:
         try:
             relevant_concepts = get_relevant_context(user_id=current_user.id, query_text=request.message, limit=5)
 

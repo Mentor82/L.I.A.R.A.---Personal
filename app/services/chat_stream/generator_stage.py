@@ -24,6 +24,7 @@ from services.cluster_info import cluster_configured
 from services.ollama_capabilities import model_supports_tools, get_model_num_predict
 from services.task_splitter import TaskBlockExtractor, parse_task_items
 from services.thinking_splitter import ThinkingSplitter
+from liara_engine.actions.local_reply import local_reply
 from services.tool_executor import get_tool_executor
 from services.tool_parser import ToolCall, get_tool_parser
 from services.toolcall_splitter import ToolCallBlockExtractor
@@ -88,6 +89,9 @@ async def stream_ollama_response(
     turn_id=None,
 ) -> AsyncGenerator[str, None]:
     """Streame Ollama-Response via Server-Sent Events."""
+    direct = local_reply(message)
+    if direct:
+        model = "local"
     use_cluster = cluster_configured()
     model = model or ("task:tool" if use_cluster else "llama3.2:3b")
     lock_watchdog_task = None
@@ -149,47 +153,6 @@ async def stream_ollama_response(
         f"message:{user_message_id}" if user_message_id is not None else None
     )
 
-    vision_context = ""
-    if images and len(images) > 0:
-        try:
-            from services.vision_service import analyze_image_with_gemma, format_vision_context_block
-            logger.info("Analyzing %d image(s) via Gemma Vision worker...", len(images))
-            yield f"data: {json.dumps({'type': 'thinking', 'text': 'Analysiere Bild(er) mit Gemma Vision in der Cloud...\\n'})}\n\n"
-            for img in images:
-                analysis = await asyncio.to_thread(analyze_image_with_gemma, img, message)
-                if analysis:
-                    vision_context += format_vision_context_block(analysis)
-        except Exception as vis_err:
-            logger.error("Gemma Vision analysis error: %s", vis_err)
-
-    supports_tools = use_cluster or await model_supports_tools(model)
-    system_prompt = assemble_streaming_system_prompt(
-        username=username,
-        personality=personality,
-        custom_instructions=custom_instructions,
-        mood_modifier=mood_modifier,
-        model=model,
-        supports_tools=supports_tools,
-        memory_context=memory_context,
-        custom_context=context,
-        action_result=action_result,
-        web_search_data=web_search_data,
-        user_id=user_id,
-        session_id=session_id,
-        vision_context=vision_context,
-    )
-
-    context_res = await prepare_context(
-        system_prompt, conversation_history, message, vision_context, session_id, model, memory_context
-    )
-    messages = context_res.messages
-    if context_res.memory_items is not None:
-        memory_context = context_res.memory_items
-
-    # Hold only standalone teasing until its short answer can be checked.
-    # The browser and the database must receive the same final text.
-    check_reply = not (images or action_result or web_search_data) and needs_reply_check(message, interaction_type)
-    ollama_tools = None if check_reply else chat_tools(supports_tools, model, user_id, session_id)
     full_response_text = ""
     full_thinking_text = ""
     full_tasks_items = None
@@ -231,6 +194,66 @@ async def stream_ollama_response(
         metadata = {'type': 'metadata', 'model': model, 'mood': mood_snapshot["mood"]}
         if session_id:
             metadata['session_id'] = session_id
+        if direct:
+            _check_lock_held()
+            yield f"data: {json.dumps(metadata)}\n\n"
+            full_response_text = direct.text
+            if user_id is not None and session_id is not None:
+                _check_lock_held()
+                persisted_attempted = True
+                saved_id = await asyncio.to_thread(_persist_turn)
+            _check_lock_held()
+            if user_id is not None:
+                mood_system.update_mood(interaction_type, intensity=intensity, turn_key=turn_key)
+            yield f"data: {json.dumps({'type': 'content', 'text': direct.text})}\n\n"
+            updated = user_id is not None and mood_system.last_update_applied
+            yield f"data: {json.dumps({'type': 'done', 'mood_updated': updated, 'action_executed': False})}\n\n"
+            if user_id is not None and session_id is not None:
+                yield f"data: {json.dumps({'type': 'persisted', 'success': saved_id is not None, 'message_id': saved_id})}\n\n"
+            return
+
+        vision_context = ""
+        if images and len(images) > 0:
+            try:
+                from services.vision_service import analyze_image_with_gemma, format_vision_context_block
+                logger.info("Analyzing %d image(s) via Gemma Vision worker...", len(images))
+                yield f"data: {json.dumps({'type': 'thinking', 'text': 'Analysiere Bild(er) mit Gemma Vision in der Cloud...\\n'})}\n\n"
+                for img in images:
+                    analysis = await asyncio.to_thread(analyze_image_with_gemma, img, message)
+                    if analysis:
+                        vision_context += format_vision_context_block(analysis)
+            except Exception as vis_err:
+                logger.error("Gemma Vision analysis error: %s", vis_err)
+
+        supports_tools = use_cluster or await model_supports_tools(model)
+        system_prompt = assemble_streaming_system_prompt(
+            username=username,
+            personality=personality,
+            custom_instructions=custom_instructions,
+            mood_modifier=mood_modifier,
+            model=model,
+            supports_tools=supports_tools,
+            memory_context=memory_context,
+            custom_context=context,
+            action_result=action_result,
+            web_search_data=web_search_data,
+            user_id=user_id,
+            session_id=session_id,
+            vision_context=vision_context,
+        )
+
+        context_res = await prepare_context(
+            system_prompt, conversation_history, message, vision_context, session_id, model, memory_context
+        )
+        messages = context_res.messages
+        if context_res.memory_items is not None:
+            memory_context = context_res.memory_items
+
+        # Hold only standalone teasing until its short answer can be checked.
+        # The browser and the database must receive the same final text.
+        check_reply = not (images or action_result or web_search_data) and needs_reply_check(message, interaction_type)
+        ollama_tools = None if check_reply else chat_tools(supports_tools, model, user_id, session_id)
+
         # The real, post-compaction prompt size for this turn - not the same
         # thing as summing every stored message's tokens (what
         # SessionContextBar used to do client-side), which only ever grows
