@@ -658,7 +658,7 @@ async def chat_with_liara(
         # 3. Mood-Detection und Update (per-user, DB-backed)
         mood_system = MoodSystem(current_user.id)
         interaction_type = MoodSystem.detect_interaction_type(request.message)
-        new_mood = mood_system.update_mood(interaction_type, intensity=0.5)
+        new_mood = mood_system.update_mood(interaction_type, intensity=MoodSystem.chat_intensity(request.message, interaction_type))
         
         # 4. Bestätigung oder Rückfrage direkt an den Nutzer zurückgeben
         if action_result and (action_result.get('success') or action_result.get('needs_clarification')):

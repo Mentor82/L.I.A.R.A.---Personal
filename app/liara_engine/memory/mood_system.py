@@ -12,14 +12,14 @@ denselben State sehen und er Restarts übersteht.
 """
 
 from enum import Enum
-from typing import Dict, List, Optional
-from datetime import datetime
+import re
+from typing import Dict, List
 
 from sqlalchemy import text
 
 from core.database import SessionLocal
 from api.models.mood_state import UserMoodState, MoodHistoryEntry
-from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer, SentimentCategory
+from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer, SentimentCategory, speaker_text
 
 
 class MoodState(str, Enum):
@@ -34,6 +34,9 @@ class MoodState(str, Enum):
 
 class InteractionType(str, Enum):
     """Typen von User-Interaktionen."""
+    REQUEST_CALM = "request_calm"
+    REQUEST_FACTUAL = "request_factual"
+    NEUTRAL = "neutral"
     TASK_COMPLETED = "task_completed"
     STRESSED_USER = "stressed_user"
     CASUAL_CHAT = "casual_chat"
@@ -55,6 +58,9 @@ MOOD_TRAIT_MODIFIERS = {
 
 # Interaktions-Typ → Mood Transition
 INTERACTION_MOOD_MAP = {
+    InteractionType.NEUTRAL: MoodState.NEUTRAL,
+    InteractionType.REQUEST_CALM: MoodState.CALM,
+    InteractionType.REQUEST_FACTUAL: MoodState.FOCUSED,
     InteractionType.TASK_COMPLETED: MoodState.ENERGETIC,
     InteractionType.STRESSED_USER: MoodState.SUPPORTIVE,
     InteractionType.CASUAL_CHAT: MoodState.PLAYFUL,
@@ -67,9 +73,9 @@ INTERACTION_MOOD_MAP = {
 MOOD_PROMPTS = {
     MoodState.NEUTRAL: "Verhalte dich ausgewogen und aufmerksam.",
     MoodState.ENERGETIC: "Sei enthusiastisch und motivierend! Zeige Energie und Optimismus.",
-    MoodState.CALM: "Sei besonders ruhig und stabilisierend. Sprich langsam und beruhigend.",
-    MoodState.SUPPORTIVE: "Fokussiere dich auf emotionale Unterstützung. Sei besonders empathisch.",
-    MoodState.FOCUSED: "Sei konzentriert und analytisch. Minimiere Ablenkungen.",
+    MoodState.CALM: "Antworte ruhig, respektvoll und ohne Witze. Gehe auf das konkrete Anliegen ein.",
+    MoodState.SUPPORTIVE: "Antworte einfühlsam und konkret. Bearbeite die Aufgabe und vermeide Annahmen über Gefühle.",
+    MoodState.FOCUSED: "Antworte sachlich, konzentriert und ohne Abschweifungen.",
     MoodState.PLAYFUL: "Sei humorvoll und kreativ. Zeige mehr Verspieltheit.",
 }
 
@@ -125,35 +131,43 @@ class MoodSystem:
             query = query.with_for_update()
         return query.first()
 
-    def _calculate_transition_confidence(
-        self,
-        db,
-        current_mood: MoodState,
-        target_mood: MoodState,
-        interaction_type: InteractionType,
-    ) -> float:
-        """Höhere Confidence bei Mood-Beharrung oder wiederkehrenden Interaktionen."""
-        base_confidence = 0.7
+    @staticmethod
+    def _transition(current_mood: MoodState, interaction_type: InteractionType, intensity: float):
+        """One signal per turn. Repetition alone is not stronger evidence."""
+        target = INTERACTION_MOOD_MAP[interaction_type]
+        if interaction_type == InteractionType.NEUTRAL:
+            return target, DEFAULT_INTENSITY, DEFAULT_CONFIDENCE
+        confidence = 0.8 if target == current_mood else 0.7
+        return target, intensity, confidence
 
-        if current_mood == target_mood:
-            base_confidence += 0.2
+    @staticmethod
+    def chat_intensity(message: str, interaction_type: InteractionType) -> float:
+        """Style strength, not a probability. Repeated emojis count as a single cue."""
+        text = speaker_text(message)
+        if interaction_type in (InteractionType.REQUEST_CALM, InteractionType.REQUEST_FACTUAL):
+            return 0.8
+        if not re.search(r"\w", text) and interaction_type != InteractionType.NEUTRAL:
+            return 0.35
+        if interaction_type in (InteractionType.POSITIVE_FEEDBACK, InteractionType.NEGATIVE_FEEDBACK,
+                                InteractionType.STRESSED_USER) and re.search(
+                r"\b(?:sehr|total|extrem|völlig|besonders|wirklich)\b", text, re.I):
+            return 0.7
+        return DEFAULT_INTENSITY
 
-        recent = (
-            db.query(MoodHistoryEntry.interaction_type)
-            .filter(MoodHistoryEntry.user_id == self.user_id)
-            .order_by(MoodHistoryEntry.created_at.desc())
-            .limit(3)
-            .all()
-        )
-        recent_types = [r[0] for r in recent]
-        if recent_types.count(interaction_type.value) >= 2:
-            base_confidence += 0.1
-
-        return min(1.0, base_confidence)
+    @staticmethod
+    def response_snapshot(snapshot: Dict, interaction_type: InteractionType,
+                          intensity: float = DEFAULT_INTENSITY) -> Dict:
+        """Plan the response tone without committing a stream that may be cancelled."""
+        if interaction_type not in INTERACTION_MOOD_MAP:
+            return snapshot
+        target, intensity, confidence = MoodSystem._transition(
+            MoodState(snapshot["mood"]), interaction_type, intensity)
+        return {**snapshot, "mood": target.value, "modifier": MOOD_PROMPTS[target],
+                "intensity": intensity, "confidence": confidence}
 
     def update_mood(self, interaction_type: InteractionType, intensity: float = 0.5) -> MoodState:
         """
-        Update Mood basierend auf Interaktion mit sanfter Transition.
+        Persist one interaction and its chosen response style.
 
         for_update=True (issue #7 item 8): two concurrent turns for the same
         user could otherwise both read the same starting state and race to
@@ -168,20 +182,10 @@ class MoodSystem:
         try:
             state = self._get_or_create_state(db, for_update=True)
             current_mood = MoodState(state.current_mood)
-            target_mood = INTERACTION_MOOD_MAP.get(interaction_type, MoodState.NEUTRAL)
-
-            confidence = self._calculate_transition_confidence(
-                db, current_mood, target_mood, interaction_type
-            )
-
-            if current_mood != target_mood:
-                state.current_mood = target_mood.value
-                state.mood_intensity = intensity
-                state.confidence = confidence
-            else:
-                state.mood_intensity = min(1.0, state.mood_intensity + 0.1)
-                state.confidence = min(1.0, confidence + 0.1)
-
+            target, strength, confidence = self._transition(current_mood, interaction_type, intensity)
+            state.current_mood = target.value
+            state.mood_intensity = strength
+            state.confidence = confidence
             state.last_interaction_type = interaction_type.value
 
             db.add(MoodHistoryEntry(
@@ -262,7 +266,7 @@ class MoodSystem:
             rows = (
                 db.query(MoodHistoryEntry)
                 .filter(MoodHistoryEntry.user_id == self.user_id)
-                .order_by(MoodHistoryEntry.created_at.desc())
+                .order_by(MoodHistoryEntry.created_at.desc(), MoodHistoryEntry.id.desc())
                 .limit(limit)
                 .all()
             )
@@ -305,60 +309,34 @@ class MoodSystem:
 
     @staticmethod
     def detect_interaction_type(message: str) -> InteractionType:
-        """
-        Erkenne Interaktions-Typ aus User-Message.
-
-        Themen-Erkennung (Work/Help/Task-Completed) bleibt keyword-basiert -
-        das sind Intent-Kategorien, die reine Sentiment-Analyse nicht
-        erkennen kann. Für die emotionale Einordnung (gestresst/positiv)
-        wird zusätzlich der schon vorhandene, robustere SentimentAnalyzer
-        herangezogen (Emoji-/Pattern-Erkennung) - der lief bisher nur fürs
-        Live-Sentiment beim Tippen. Die festen Keyword-Listen bleiben aber
-        als zweite Bedingung bestehen: der Analyzer verlangt intern min.
-        ~2 Signale bevor eine Kategorie den Neutral-Schwellenwert (0.3)
-        übersteigt, ein einzelnes Wort wie "danke" oder "gestresst" reicht
-        ihm allein oft nicht - die Keyword-Liste fängt genau diese Fälle
-        weiterhin zuverlässig ab, der Analyzer ergänzt nur zusätzliche
-        Fälle (Emojis, Formulierungen ohne die exakten Wörter).
-        """
-        message_lower = message.lower()
-        sentiment = get_sentiment_analyzer().analyze_sentiment(message)
-        category = sentiment["category"]
-
-        stress_keywords = ["gestresst", "stress", "überforderung", "zu viel", "schaffe es nicht"]
-        if any(keyword in message_lower for keyword in stress_keywords) or category in (
-            SentimentCategory.ANXIOUS.value, SentimentCategory.VERY_NEGATIVE.value
-        ):
-            return InteractionType.STRESSED_USER
-
-        work_keywords = ["meeting", "deadline", "projekt", "code", "review"]
-        if any(keyword in message_lower for keyword in work_keywords):
+        """Choose LIARA's response style, not a diagnosis of the speaker."""
+        text = speaker_text(message).casefold()
+        if not text:
+            return InteractionType.NEUTRAL
+        if re.search(r"\b(?:bitte sachlich|sachlich bleiben|bleib sachlich|antworte (?:bitte )?sachlich)\b", text):
+            return InteractionType.REQUEST_FACTUAL
+        if re.search(r"\b(?:keine witze|ohne witze|ich möchte (?:jetzt )?ruhe|bitte ruhig|bleib ruhig)\b", text):
+            return InteractionType.REQUEST_CALM
+        if re.search(r"\b(?:server|build|dienst|system)\b.{0,50}\b(?:ausgefallen|fehlgeschlagen|abgestürzt)\b", text):
             return InteractionType.WORK_FOCUSED
-
-        help_keywords = ["hilfe", "help", "wie kann ich", "unterstützung", "problem"]
-        if any(keyword in message_lower for keyword in help_keywords):
+        category = get_sentiment_analyzer().analyze_sentiment(message)["category"]
+        if category in (SentimentCategory.ANXIOUS, SentimentCategory.VERY_NEGATIVE):
+            return InteractionType.STRESSED_USER
+        if re.search(r"\b(?:hilf|hilfe|help|helfen|unterstützung|wie kann ich|brauche rat)\b", text):
             return InteractionType.SEEKING_HELP
-
-        complete_keywords = ["erledigt", "fertig", "done", "geschafft", "abgeschlossen"]
-        if any(keyword in message_lower for keyword in complete_keywords):
-            return InteractionType.TASK_COMPLETED
-
-        positive_keywords = ["danke", "super", "perfekt", "gut", "toll"]
-        if any(keyword in message_lower for keyword in positive_keywords) or category in (
-            SentimentCategory.VERY_POSITIVE.value,
-            SentimentCategory.POSITIVE.value,
-            SentimentCategory.EXCITED.value,
-        ):
-            return InteractionType.POSITIVE_FEEDBACK
-
-        # Vorher komplett unerreichbar über die Heuristik - jetzt via Analyzer.
-        if category == SentimentCategory.NEGATIVE.value:
+        if category == SentimentCategory.NEGATIVE:
             return InteractionType.NEGATIVE_FEEDBACK
-
-        if category == SentimentCategory.CONFUSED.value:
+        if category == SentimentCategory.CONFUSED or re.search(r"\bproblem\b", text):
             return InteractionType.SEEKING_HELP
-
-        return InteractionType.CASUAL_CHAT
+        if not text.endswith("?") and re.search(r"\b(?:erledigt|fertig|done|geschafft|abgeschlossen)\b", text):
+            return InteractionType.TASK_COMPLETED
+        if re.search(r"\b(?:meeting|deadline|projekt|code|review|debuggen|deploye?|implementiere?|analysiere?|prüfe?|test durchführen)\b", text):
+            return InteractionType.WORK_FOCUSED
+        if category in (SentimentCategory.VERY_POSITIVE, SentimentCategory.POSITIVE, SentimentCategory.EXCITED):
+            return InteractionType.POSITIVE_FEEDBACK
+        if re.search(r"\b(?:hallo|hi|hey|moin|guten morgen|witz|haha|hihi|lol)\b|[;:]-?[)d]|[😉😂😄]", text):
+            return InteractionType.CASUAL_CHAT
+        return InteractionType.NEUTRAL
 
 
 def default_mood_snapshot() -> Dict:

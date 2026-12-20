@@ -1,3 +1,4 @@
+import NoteTagInput from './NoteTagInput';
 import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { cleanNoteHtml } from '../utils/noteHtml';
 import { mergeNoteTags, loadNotes, buildCategoryTree, filterNotesByCategory, stripHtml } from '../utils/noteFilters';
@@ -164,15 +165,6 @@ const NotesFileManager = () => {
       tags: note.tags || []
     });
     openEditor();
-  };
-
-  const handleAddTag = () => {
-    setFormData(data => ({ ...data, tags: mergeNoteTags(data.tags, tagInput) }));
-    setTagInput('');
-  };
-
-  const handleRemoveTag = (tag) => {
-    setFormData({ ...formData, tags: formData.tags.filter(t => t !== tag) });
   };
 
   const openOriginChat = (sessionId) => {
@@ -556,29 +548,8 @@ const NotesFileManager = () => {
                 </div>
               </div>
 
-              <div className="form-group">
-                <label>Tags (optional)</label>
-                <div className="tag-input-group">
-                  <input
-                    type="text"
-                    value={tagInput}
-                    onChange={(e) => setTagInput(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddTag(); } }}
-                    placeholder="Tag eingeben und Enter drücken..."
-                  />
-                  <button type="button" onClick={handleAddTag} className="add-tag-btn">+</button>
-                </div>
-                {formData.tags.length > 0 && (
-                  <div className="tags-display">
-                    {formData.tags.map(tag => (
-                      <span key={tag} className="tag">
-                        {tag}
-                        <button type="button" onClick={() => handleRemoveTag(tag)}>×</button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <NoteTagInput tags={formData.tags} setFormData={setFormData}
+                tagInput={tagInput} setTagInput={setTagInput} />
 
               <div className="form-group">
                 <label>Inhalt</label>

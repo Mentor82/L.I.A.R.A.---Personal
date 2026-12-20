@@ -124,7 +124,8 @@ async def stream_ollama_response(
 
     mood_system = mood_cls(user_id)
     interaction_type = mood_cls.detect_interaction_type(message)
-    mood_snapshot = mood_system.get_snapshot()
+    intensity = MoodSystem.chat_intensity(message, interaction_type)
+    mood_snapshot = MoodSystem.response_snapshot(mood_system.get_snapshot(), interaction_type, intensity)
     mood_modifier = mood_snapshot["modifier"]
 
     if user_id is not None and session_id is not None:
@@ -233,9 +234,13 @@ async def stream_ollama_response(
                 if user_id and session_id:
                     db_shortcut = SessionLocal()
                     try:
-                        persist_assistant_message(db_shortcut, session_id, user_id, confirmation_text)
+                        persist_assistant_message(db_shortcut, session_id, user_id, confirmation_text,
+                                                  model=model, mood=mood_snapshot["mood"])
                     finally:
                         db_shortcut.close()
+                if user_id is not None:
+                    _check_lock_held()
+                    mood_system.update_mood(interaction_type, intensity=intensity)
                 yield f"data: {json.dumps({'type': 'content', 'text': confirmation_text})}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'action_executed': bool(action_result.get('success'))})}\n\n"
                 return
@@ -634,7 +639,8 @@ async def stream_ollama_response(
             pass
 
         if user_id is not None:
-            mood_system.update_mood(interaction_type, intensity=0.5)
+            _check_lock_held()
+            mood_system.update_mood(interaction_type, intensity=intensity)
 
         usage_info = calculate_usage_stats(
             prompt_tokens=total_prompt_tokens,

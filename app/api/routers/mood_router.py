@@ -5,8 +5,7 @@ Endpoints für Liara's dynamisches Stimmungssystem (pro User, DB-backed).
 """
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
 
 from core.dependencies import require_active_user
 from api.models.base_models import User
@@ -23,7 +22,7 @@ router = APIRouter(prefix="/mood", tags=["Mood System"])
 class MoodUpdateRequest(BaseModel):
     """Request für manuelle Mood-Updates."""
     interaction_type: InteractionType
-    intensity: Optional[float] = 0.5
+    intensity: float = Field(0.5, ge=0, le=1)
 
 
 class MoodDetectRequest(BaseModel):
@@ -91,6 +90,7 @@ def detect_mood_from_message(
     return {
         "message": request.message,
         "detected_interaction": interaction_type.value,
+        "recommended_mood": MoodSystem.response_snapshot(snapshot, interaction_type)["mood"],
         "current_mood": snapshot["mood"],
     }
 
@@ -166,7 +166,7 @@ def get_mood_history(
     Returns:
         Liste von Mood-Einträgen mit Confidence
     """
-    limit = min(limit, 50)  # Max 50
+    limit = max(1, min(limit, 50))  # Max 50
     mood_system = MoodSystem(current_user.id)
 
     return {

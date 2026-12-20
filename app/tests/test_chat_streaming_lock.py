@@ -47,6 +47,24 @@ class TestChatStreamingLock(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[-1], {"type": "done", "action_executed": False})
             client.assert_not_called()
 
+    async def test_action_uses_current_tone_and_commits_it_once(self):
+        from liara_engine.memory.mood_system import InteractionType
+        action = {"success": True, "action": "list_notes", "message": "Deine Notizen"}
+        with patch("api.routers.chat_streaming.MoodSystem") as mood, \
+             patch("services.chat_stream.generator_stage.SessionLocal"), \
+             patch("core.database.get_db_context") as db_context, \
+             patch("services.chat_stream.request_stage.load_structured_session_state", return_value=None), \
+             patch("services.chat_stream.generator_stage.cluster_configured", return_value=False), \
+             patch("services.chat_stream.generator_stage.model_supports_tools", new_callable=AsyncMock, return_value=False):
+            mood.return_value.get_snapshot.return_value = {"mood": "playful", "modifier": ""}
+            mood.detect_interaction_type.return_value = InteractionType.STRESSED_USER
+            db_context.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
+            stream = stream_ollama_response(message="Zeig meine Notizen, ich bin gestresst",
+                                            action_result=action, user_id=7, session_id=None)
+            events = [json.loads(chunk[6:]) async for chunk in stream if chunk.startswith("data: ")]
+            self.assertEqual(next(e["mood"] for e in events if e["type"] == "metadata"), "supportive")
+            mood.return_value.update_mood.assert_called_once_with(InteractionType.STRESSED_USER, intensity=0.5)
+
     def test_lock_constants(self):
         """Verify that lease TTL is short for fast crash-recovery, while acquire timeout allows long turns."""
         self.assertLessEqual(SESSION_GENERATION_LOCK_TTL, 120)  # Crash-recovery TTL <= 120s

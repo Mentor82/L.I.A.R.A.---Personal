@@ -1,3 +1,4 @@
+import { moodLabel } from '../../utils/moodLabels';
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import MarkdownMessage from '../MarkdownMessage';
@@ -245,7 +246,7 @@ export function ChatBubbleFooter({ model, mood, tokens, content, thinking }) {
     <div className="bubble-footer">
       <div className="bubble-footer-left">
         {model && <span className="bubble-model">🤖 {model}</span>}
-        {mood && <span className="bubble-mood"> · 🌙 {mood}</span>}
+        {mood && <span className="bubble-mood"> · 🌙 {moodLabel(mood)}</span>}
       </div>
       {tok && (
         <div

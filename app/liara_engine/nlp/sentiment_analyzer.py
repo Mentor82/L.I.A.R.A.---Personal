@@ -6,7 +6,7 @@ Version: 1.0
 """
 
 from enum import Enum
-from typing import Dict, List, Tuple, Optional
+from typing import Dict
 from datetime import datetime
 import re
 
@@ -23,6 +23,36 @@ class SentimentCategory(str, Enum):
     CONFUSED = "confused"                # 🤔 Verwirrt (Unsicherheit, Fragen)
 
 
+# Only classify the speaker's own words. In particular, do not interpret a
+# quoted error, a code example or the contents of a saved note as feedback.
+_PAYLOAD = re.compile(
+    r"^(?:bitte\s+)?(?:(?:(?:erstelle?|mache?|lege?|speichere?|schreibe?)\s+"
+    r"(?:(?:mir|eine?|einen|neue[nrs]?|angepinnte|bitte)\s+)*)"
+    r"(?:notiz|aufgabe|termin|task)\b|(?:notiz|aufgabe|termin|to-?do|task)\s*:|"
+    r"neue[rns]?\s+(?:notiz|aufgabe|termin|task)\b|notiere?\b|merke?\s+dir\b)", re.I)
+_QUOTED = re.compile(r'(?s)```.*?```|`[^`\n]*`|"[^"\n]*"|„[^“\n]*“|“[^”\n]*”|»[^«\n]*«|https?://\S+')
+_DENIED = re.compile(
+    r"\b(?:kein(?:e[nrms]?)?|nicht|ohne)\s+(?:(?:mehr|so|wirklich|sehr|sonderlich)\s+){0,3}"
+    r"(?:stress|gestresst|überfordert|traurig|deprimiert|nervös|wütend|panik|angst|sorgen?|"
+    r"problem[e]?|fehler|hilfe|unterstützung|verwirrt|fertig|erledigt|geschafft|abgeschlossen|"
+    r"schlecht|schlimm|schwierig|verzweifelt|glücklich|begeistert|aufgeregt|sauer|genervt|frustriert|unglücklich|erschöpft)\b", re.I)
+
+
+def speaker_text(text: str) -> str:
+    text = text.strip()
+    if _PAYLOAD.match(text):
+        return ""
+    text = _QUOTED.sub(" ", text)
+    text = re.sub(r"(?m)^\s*>[^\n]*", " ", text)
+    text = re.sub(r"\b(?:kein(?:e[nrms]?)?|ohne)\s+(?:zeit)?druck\b", " ", text, flags=re.I)
+    text = re.sub(r"\bnicht,?\s+dass ich (?:begeistert|glücklich|traurig) wäre\b", " ", text, flags=re.I)
+    text = re.sub(r"\b(?:du bist|bist du|er ist|sie ist|ist (?:er|sie)|"
+                  r"(?:mein[e]?|dein[e]?|der|die)\s+\w+\s+ist)\s+"
+                  r"(?:(?:doch|auch|bestimmt|so|sehr|heute|jetzt)\s+){0,4}"
+                  r"(?:traurig|wütend|gestresst|überfordert|glücklich|genervt|sauer)\b", " ", text, flags=re.I)
+    return _DENIED.sub(" ", text).strip()
+
+
 class EmotionMarkers:
     """Emotionale Marker und Schlüsselwörter für Sentiment-Detection."""
     
@@ -31,10 +61,9 @@ class EmotionMarkers:
         'keywords': [
             'super', 'fantastisch', 'genial', 'perfekt', 'wunderbar',
             'ausgezeichnet', 'hervorragend', 'begeistert', 'glücklich',
-            'liebe', 'amazing', 'awesome', 'love', 'brilliant', 'excellent'
+            'großartig', 'amazing', 'awesome', 'love', 'brilliant', 'excellent'
         ],
         'patterns': [
-            r'!!!+',  # Mehrfache Ausrufezeichen
             r'😍|🥰|😊|🤗|🎉|✨|💖',  # Emojis
             r'\b(sehr|mega|ultra|echt)\s+(gut|toll|super|cool)\b'
         ],
@@ -45,12 +74,12 @@ class EmotionMarkers:
     POSITIVE = {
         'keywords': [
             'gut', 'schön', 'toll', 'nice', 'cool', 'danke', 'thanks',
-            'freue', 'gefällt', 'mag', 'gerne', 'hilfreich', 'klappt',
-            'funktioniert', 'prima', 'okay', 'passt', 'like', 'good'
+            'freue', 'gefreut', 'gefällt', 'mag', 'gerne', 'hilfreich',
+            'prima', 'okay', 'like', 'good'
         ],
         'patterns': [
-            r'!',  # Einzelnes Ausrufezeichen
             r'🙂|😀|👍|👌|✅',
+            r'\b(?:das|es|jetzt|wieder)\s+(?:funktioniert|klappt|passt)\b',
             r'\b(ganz|ziemlich)\s+(gut|ok|nice)\b'
         ],
         'score': 0.6
@@ -59,7 +88,7 @@ class EmotionMarkers:
     # Sehr negative Emotionen
     VERY_NEGATIVE = {
         'keywords': [
-            'hasse', 'schrecklich', 'furchtbar', 'katastrophe', 'wütend',
+            'hasse', 'schrecklich', 'furchtbar', 'katastrophe', 'wütend', 'sauer', 'unglücklich',
             'verzweifelt', 'traurig', 'deprimiert', 'awful', 'terrible',
             'hate', 'horrible', 'worst', 'disaster', 'miserable'
         ],
@@ -74,15 +103,19 @@ class EmotionMarkers:
     # Negative Emotionen
     NEGATIVE = {
         'keywords': [
-            'schlecht', 'nicht gut', 'problem', 'fehler', 'nervt', 'ärgerlich',
+            'schlecht', 'nicht gut', 'nervt', 'ärgerlich',
             'frustrierend', 'schwierig', 'kompliziert', 'bad', 'wrong',
-            'issue', 'error', 'annoying', 'difficult', 'frustrating',
-            'klappt nicht', 'funktioniert nicht', 'geht nicht'
+            'annoying', 'difficult', 'frustrating',
+            'unzufrieden', 'misslungen'
         ],
         'patterns': [
             r'😞|😕|😐|👎',
-            r'\bnicht\s+(gut|toll|schön|ok)\b',
-            r'\bkein(e)?\s+(ahnung|plan|hilfe)\b'
+            r'\bnicht\s+(?:(?:mehr|so|wirklich|besonders)\s+){0,2}(?:gut|toll|schön|ok|hilfreich|super|perfekt)\b',
+            r'\b(?:funktioniert|klappt|geht|passt|gefällt)(?:\s+(?:mir|leider|immer|noch|so|einfach|das)){0,4}\s+nicht\b(?!\s+nur)',
+            r'\b(?:enttäuscht|frustriert|genervt|falsch|mist)\b',
+            r'\b(?:das|die antwort|du)\s+(?:warst?|ist|bist)\s+nicht\s+(?:richtig|korrekt)\b',
+            r'\bkeine?\s+(?:gute[rns]?|hilfreiche[rns]?)\s+(?:antwort|lösung|idee|vorschlag)\b',
+            r'\bnicht (?:mehr )?(?:zufrieden|einverstanden)\b'
         ],
         'score': -0.6
     }
@@ -90,15 +123,16 @@ class EmotionMarkers:
     # Ängstlich/Gestresst
     ANXIOUS = {
         'keywords': [
-            'stress', 'angst', 'sorge', 'nervös', 'unsicher', 'besorgt',
-            'panik', 'druck', 'überwältigt', 'anxious', 'worried',
+            'stress', 'gestresst', 'überfordert', 'angst', 'sorge', 'nervös', 'unsicher', 'besorgt',
+            'panik', 'zeitdruck', 'überwältigt', 'anxious', 'worried',
             'nervous', 'scared', 'afraid', 'overwhelmed', 'pressure'
         ],
         'patterns': [
             r'😰|😨|😱|😓',
             r'\b(zu viel|zu wenig)\s+(zeit|energie|kraft)\b',
-            r'\bwas\s+wenn\b',
-            r'\bhilfe\b.*\!'
+            r'\b(?:ich stehe unter druck|mir ist (?:das |alles )?zu viel|ich schaffe (?:das|es) nicht)\b',
+            r'\bich bin (?:total|völlig|komplett|fix und) fertig\b',
+            r'\b(?:erschöpft|überlastet|ausgebrannt)\b'
         ],
         'score': -0.4
     }
@@ -120,15 +154,16 @@ class EmotionMarkers:
     # Verwirrt/Unsicher
     CONFUSED = {
         'keywords': [
-            'verwirrt', 'verstehe nicht', 'unklar', 'verstehe', 'weiß nicht',
+            'verwirrt', 'verstehe nicht', 'unklar', 'weiß nicht',
             'confused', 'dont understand', 'not sure', 'unclear', 'huh',
-            'was meinst du', 'wie geht das', 'was ist'
+            'was meinst du', 'wie geht das'
         ],
         'patterns': [
             r'🤔|😕|❓',
-            r'\b(wie|was|wann|wo|warum)\s+.*\?',
+            r'\b(?:ich )?verstehe (?:das |es )?nicht\b',
             r'\?\?+',  # Mehrfache Fragezeichen
-            r'\baber\s+(wie|was|warum)\b'
+            r'\baber\s+(wie|was|warum)\b',
+            r'\bkeine?\s+(?:ahnung|plan)\b'
         ],
         'score': 0.0
     }
@@ -144,7 +179,6 @@ class SentimentAnalyzer:
     def __init__(self):
         """Initialisiere Sentiment Analyzer."""
         self.emotion_markers = EmotionMarkers()
-        self.sentiment_history: List[Tuple[str, SentimentCategory, float, datetime]] = []
     
     def analyze_sentiment(self, text: str) -> Dict:
         """
@@ -161,10 +195,14 @@ class SentimentAnalyzer:
             - indicators: Gefundene Indikatoren
             - emotion_intensity: Intensität (0.0-1.0)
         """
-        if not text or len(text.strip()) < 2:
+        text = speaker_text(text or '')
+        if not text:
             return self._neutral_response()
         
         text_lower = text.lower()
+        # A conflicting cue is not reliable praise; keep the draft unlabelled.
+        if ("🙄" in text or "🤦" in text) and re.search(r"\b(?:super|toll|großartig|perfekt)\b", text_lower):
+            return self._neutral_response()
         
         # Sammle Scores von allen Kategorien
         category_scores = {
@@ -191,29 +229,30 @@ class SentimentAnalyzer:
             )
         }
         
-        # Finde stärkste Kategorie
-        best_category = max(category_scores.items(), key=lambda x: x[1]['total_score'])
-        category, category_data = best_category
-        
-        # Wenn kein starkes Signal, dann Neutral
-        if category_data['total_score'] < 0.3:
+        # Punctuation alone is not sentiment. Explicit complaints override
+        # politeness ("Danke, aber das klappt nicht") and decorative emojis.
+        negative = category_scores[SentimentCategory.NEGATIVE]
+        anxious = category_scores[SentimentCategory.ANXIOUS]
+        if category_scores[SentimentCategory.VERY_NEGATIVE]['total_score']:
+            category = SentimentCategory.VERY_NEGATIVE
+        elif anxious['total_score'] > 0:
+            category = SentimentCategory.ANXIOUS
+        elif negative['total_score'] > 0:
+            category = SentimentCategory.NEGATIVE
+        else:
+            category = max(category_scores, key=lambda key: category_scores[key]['total_score'])
+        category_data = category_scores[category]
+        if category in (SentimentCategory.POSITIVE, SentimentCategory.VERY_POSITIVE) and text.endswith("?"):
             return self._neutral_response()
-        
-        # Berechne finalen Sentiment-Score
-        sentiment_score = self._calculate_final_score(category_scores)
-        
-        # Speichere in History
-        self.sentiment_history.append((
-            text[:50],  # Nur erste 50 Zeichen
-            category,
-            sentiment_score,
-            datetime.now()
-        ))
-        
-        # Behalte nur letzte 20 Einträge
-        if len(self.sentiment_history) > 20:
-            self.sentiment_history.pop(0)
-        
+        if not category_data['total_score']:
+            return self._neutral_response()
+
+        sentiment_score = category_data['intensity']
+        if category in (SentimentCategory.NEGATIVE, SentimentCategory.VERY_NEGATIVE, SentimentCategory.ANXIOUS):
+            sentiment_score *= -1
+        elif category == SentimentCategory.CONFUSED:
+            sentiment_score = 0.0
+
         return {
             'category': category.value,
             'score': round(sentiment_score, 2),
@@ -236,7 +275,7 @@ class SentimentAnalyzer:
         
         # Keyword-Matching
         for keyword in marker_config['keywords']:
-            if keyword.lower() in text_lower:
+            if re.search(r'(?<!\w)' + re.escape(keyword) + r'(?!\w)', text_lower):
                 keyword_matches += 1
                 found_indicators.append(keyword)
         
@@ -256,39 +295,22 @@ class SentimentAnalyzer:
         confidence = min(1.0, len(found_indicators) / 2)  # 2+ Indikatoren = 100% Confidence
         
         # Intensität (wie stark ist die Emotion?)
-        intensity = normalized_score * abs(marker_config['score'])
+        # Confusion has no polarity but can still be a strong signal.
+        intensity = normalized_score * (abs(marker_config['score']) or 0.6)
         
         return {
-            'total_score': normalized_score * abs(marker_config['score']),
+            'total_score': intensity,
             'confidence': confidence,
             'found_indicators': found_indicators[:3],  # Max 3 zeigen
             'intensity': intensity
         }
-    
-    def _calculate_final_score(self, category_scores: Dict) -> float:
-        """
-        Berechne finalen Sentiment-Score (-1.0 bis 1.0).
-        
-        Kombiniert alle Kategorie-Scores zu einem Gesamt-Score.
-        """
-        weighted_sum = 0.0
-        
-        for category, data in category_scores.items():
-            if category in [SentimentCategory.VERY_POSITIVE, SentimentCategory.EXCITED, SentimentCategory.POSITIVE]:
-                weighted_sum += data['total_score']
-            elif category in [SentimentCategory.VERY_NEGATIVE, SentimentCategory.NEGATIVE, SentimentCategory.ANXIOUS]:
-                weighted_sum -= data['total_score']
-            # CONFUSED und NEUTRAL bleiben bei 0
-        
-        # Normalisiere auf -1.0 bis 1.0
-        return max(-1.0, min(1.0, weighted_sum))
     
     def _neutral_response(self) -> Dict:
         """Standard-Response für neutralen Sentiment."""
         return {
             'category': SentimentCategory.NEUTRAL.value,
             'score': 0.0,
-            'confidence': 1.0,
+            'confidence': 0.0,
             'indicators': [],
             'emotion_intensity': 0.0,
             'timestamp': datetime.now().isoformat()
@@ -308,13 +330,13 @@ class SentimentAnalyzer:
         
         mood_mapping = {
             SentimentCategory.VERY_POSITIVE.value: 'energetic',
-            SentimentCategory.POSITIVE.value: 'playful',
+            SentimentCategory.POSITIVE.value: 'energetic',
             SentimentCategory.NEUTRAL.value: 'neutral',
-            SentimentCategory.NEGATIVE.value: 'supportive',
-            SentimentCategory.VERY_NEGATIVE.value: 'calm',
+            SentimentCategory.NEGATIVE.value: 'calm',
+            SentimentCategory.VERY_NEGATIVE.value: 'supportive',
             SentimentCategory.ANXIOUS.value: 'supportive',
             SentimentCategory.EXCITED.value: 'energetic',
-            SentimentCategory.CONFUSED.value: 'focused'
+            SentimentCategory.CONFUSED.value: 'supportive'
         }
         
         return mood_mapping.get(category, 'neutral')
@@ -329,63 +351,15 @@ class SentimentAnalyzer:
         Returns:
             Modifier-String für System-Prompt
         """
-        category = sentiment_result['category']
-        intensity = sentiment_result['emotion_intensity']
-        
-        modifiers = {
-            SentimentCategory.VERY_POSITIVE.value: 
-                "Der User ist sehr positiv gestimmt! Teile ihre Begeisterung mit energetischer, freudiger Sprache. 🎉",
-            
-            SentimentCategory.POSITIVE.value: 
-                "Der User ist gut gelaunt. Bleibe freundlich und positiv, aber nicht übertrieben enthusiastisch.",
-            
-            SentimentCategory.NEGATIVE.value: 
-                "Der User wirkt frustriert oder unzufrieden. Sei besonders geduldig, verständnisvoll und lösungsorientiert.",
-            
-            SentimentCategory.VERY_NEGATIVE.value: 
-                "Der User ist sehr negativ gestimmt oder aufgebracht. Reagiere mit maximaler Empathie, Ruhe und Unterstützung. Biete konkrete Hilfe an.",
-            
-            SentimentCategory.ANXIOUS.value: 
-                "Der User wirkt gestresst oder ängstlich. Sei beruhigend, strukturiert und vermittle Sicherheit. Zeige Verständnis.",
-            
-            SentimentCategory.EXCITED.value: 
-                "Der User ist aufgeregt und voller Energie! Teile die Begeisterung und sei motivierend.",
-            
-            SentimentCategory.CONFUSED.value: 
-                "Der User ist verwirrt oder unsicher. Sei besonders klar, strukturiert und erklärend. Vermeide Fachjargon.",
-            
-            SentimentCategory.NEUTRAL.value: 
-                "Der User kommuniziert neutral/sachlich. Bleibe professionell und informativ."
-        }
-        
-        modifier = modifiers.get(category, modifiers[SentimentCategory.NEUTRAL.value])
-        
-        # Intensitäts-Boost
-        if intensity > 0.7:
-            modifier += f" Die Emotion ist stark ausgeprägt (Intensität: {intensity:.0%})."
-        
-        return modifier
-    
-    def get_sentiment_history(self, limit: int = 10) -> List[Dict]:
-        """
-        Hole Sentiment-History.
-        
-        Args:
-            limit: Max Anzahl Einträge
-            
-        Returns:
-            Liste von Sentiment-Einträgen
-        """
-        history = list(self.sentiment_history)[-limit:]
-        return [
-            {
-                'text_preview': entry[0],
-                'category': entry[1].value,
-                'score': round(entry[2], 2),
-                'timestamp': entry[3].isoformat()
-            }
-            for entry in history
-        ]
+        return {
+            "very_positive": "Antworte motivierend und freundlich.",
+            "positive": "Bleibe freundlich und positiv.",
+            "negative": "Antworte ruhig, geduldig und lösungsorientiert.",
+            "very_negative": "Reagiere einfühlsam und biete konkrete Hilfe an.",
+            "anxious": "Gehe ruhig und strukturiert vor.",
+            "excited": "Greife Begeisterung auf, soweit sie zum Anliegen passt.",
+            "confused": "Erkläre die nächsten Schritte klar und verständlich.",
+        }.get(sentiment_result["category"], "Antworte ausgewogen und aufmerksam.")
 
 
 # Singleton-Instanz

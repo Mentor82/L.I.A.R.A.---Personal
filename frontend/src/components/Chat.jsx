@@ -6,7 +6,8 @@ import { getChatSessions, createChatSession, getSessionMessages, deleteChatSessi
 import { streamChatSSE } from '../services/sseClient';
 import WebSearchResults from './WebSearchResults';
 import MarkdownMessage from './MarkdownMessage';
-import SentimentIndicator, { SentimentBadge } from './SentimentIndicator';
+import { moodLabel } from '../utils/moodLabels';
+import { SentimentBadge } from './SentimentIndicator';
 import { MemoryIndicator, MemoryBadge } from './MemoryIndicator';
 import liaraLogo from '../assets/LIARA-LOGO.png';
 import { compressAndFormatImage } from '../utils/imageCompressor';
@@ -211,22 +212,32 @@ function Chat() {
     fetchModels();
   }, []);
 
-  // Lade aktuellen Mood
   useEffect(() => {
+    setLiveSentiment(null);
+    return analyzeSentimentDebounced(message, setLiveSentiment, 800);
+  }, [message, activeSessionId]);
+
+  // A stream supplies its own tone. Ignore any older status request until it ends.
+  useEffect(() => {
+    if (generating) return;
+    let active = true;
+    let timer;
     const fetchMood = async () => {
       try {
         const data = await moodAPI.getStatus();
-        setCurrentMood(data.current_mood);
+        if (active) setCurrentMood(data.current_mood);
       } catch (error) {
-        console.error('Error loading mood:', error);
+        if (active) console.error('Error loading mood:', error);
+      } finally {
+        if (active) timer = setTimeout(fetchMood, 10000);
       }
     };
-
     fetchMood();
-    // Refresh alle 10 Sekunden
-    const interval = setInterval(fetchMood, 10000);
-    return () => clearInterval(interval);
-  }, []);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [generating]);
 
   // Catch-all for activeSessionId changing via any path (new session,
   // mount-time restore, etc.) - switchSession's own explicit reset above
@@ -487,6 +498,7 @@ function Chat() {
         },
         onEvent: async (parsed) => {
           if (parsed.type === 'metadata') {
+            if (parsed.mood) setCurrentMood(parsed.mood);
             updateAssistantMessage({ model: parsed.model, mood: parsed.mood });
             if (parsed.context_tokens != null && parsed.context_limit != null) {
               setContextInfo({ tokens: parsed.context_tokens, limit: parsed.context_limit });
@@ -592,14 +604,6 @@ function Chat() {
           }
         }
       });
-
-      // Mood-Refresh nach erfolgreicher Antwort
-      try {
-        const moodData = await moodAPI.getStatus();
-        setCurrentMood(moodData.current_mood);
-      } catch (moodError) {
-        console.error('[Chat] Mood-Status-Refresh fehlgeschlagen (nicht kritisch):', moodError);
-      }
 
     } catch (error) {
       if (error.name === 'AbortError') {
@@ -1046,7 +1050,7 @@ function Chat() {
           <div className="chat-title">
             <h2><img src={liaraLogo} alt="LIARA" className="chat-title-logo" /> {activeSession?.title || 'Chat mit Liara'}</h2>
           {currentMood && (
-            <span className="chat-mood-indicator">Mood: {currentMood}</span>
+            <span className="chat-mood-indicator">LIARA · {moodLabel(currentMood)}</span>
           )}
         </div>
         <div className="chat-controls">
@@ -1273,8 +1277,8 @@ function Chat() {
                 </div>
               )}
               <ChatBubbleFooter
-                model={msg.model}
-                mood={msg.mood}
+                model={msg.role === 'assistant' ? msg.model : null}
+                mood={msg.role === 'assistant' ? msg.mood : null}
                 tokens={msg.tokens}
                 content={msg.content}
                 thinking={msg.thinking}
@@ -1320,7 +1324,7 @@ function Chat() {
 
       <form onSubmit={handleSubmit} className="chat-input-form">
         {/* Live-Sentiment-Badge */}
-        {liveSentiment && (
+        {liveSentiment && liveSentiment.category !== 'neutral' && (
           <div className="sentiment-container">
             <SentimentBadge sentiment={liveSentiment} />
           </div>
@@ -1427,13 +1431,7 @@ function Chat() {
 
           <textarea
             value={message}
-            onChange={(e) => {
-              setMessage(e.target.value);
-              // Live-Sentiment-Analyse mit Debounce
-              analyzeSentimentDebounced(e.target.value, (sentiment) => {
-                setLiveSentiment(sentiment);
-              }, 800);  // 800ms Debounce
-            }}
+            onChange={e => setMessage(e.target.value)}
             onKeyPress={handleKeyPress}
             onPaste={handlePaste}
             placeholder={selectedImage ? "Beschreibe das Bild oder stelle eine Frage..." : "Schreibe eine Nachricht... (Enter zum Senden, Shift+Enter für neue Zeile, Bild einfügen mit Strg+V)"}
