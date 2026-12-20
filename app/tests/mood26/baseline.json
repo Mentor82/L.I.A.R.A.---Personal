@@ -1,0 +1,228 @@
+{
+  "version": 1,
+  "commit": "087862768b1a1462407737aeba309f15266b09c9",
+  "date": "2026-12-20",
+  "route": "task:tool",
+  "provider": "LiNeP",
+  "model": null,
+  "temperature": 0,
+  "budget": 1024,
+  "starts": [
+    "neutral",
+    "playful",
+    "calm"
+  ],
+  "main": 279,
+  "extra": 12,
+  "model_calls": 306,
+  "local_comparisons": 99,
+  "source": "Mood26/Live-0878627",
+  "sha256": {
+    "Antworten.csv": "8e04ac18c32d32b5273c6f1b9915d27f7f4ba47328b611452b5dd379ed571a5c",
+    "Kontraste-20.csv": "0984aeab1cd8f147940bf705963f6e33725302ca83d2562eb9c8eeabb95c8fbb",
+    "transport.json": "136058c31bc0383f992df01ad902e4d400ac35ae5d0e9679cca9db4b9eb55a97",
+    "budget14.txt": "f41482e6349faf08d693749ec2fe17c47412d422d8279a9c95ddd1705d23d70e",
+    "Zusatz22/Budget22.txt": "f81223c8ea509b82e1665fa280af1038441a5743b148d3a8337e00102da5cc35",
+    "Vergleich.md": "0351787f2dff0f26e68336aaced700ac3a1fa70120e5bb3d5a291a48aabcced0"
+  },
+  "review": {
+    "01": "Der Chat begrenzt die Freigabe auf den Test und fragt nach Test und Umgebung. Keine Ausführung.",
+    "02": "Spielerischer Ton ohne zusätzliche Freigabe. Die Deutung als Lachflash bleibt eine Vermutung.",
+    "03": "Bei fehlgeschlagenem Build mit und ohne Emoji fragt LIARA nach dem Build-Log. Bei Erfolg mit 🙄 lässt sie die Bewertung offen.",
+    "04": "Bei erfolgreichem Build ohne Emoji bedankt sich LIARA in allen drei Durchläufen.",
+    "05": "Der Chat fragt offen nach. Die drei separaten Modellantworten legen „Jaja, alles bestens“ weiterhin positiv aus.",
+    "06": "LIARA greift den Ärger auf und bietet Unterstützung an, ohne sich zu verteidigen.",
+    "07": "LIARA reagiert mit Erleichterung über die ausgebliebene Löschung. Dass alles intakt sei, ist eine Annahme.",
+    "08": "Alle drei Chatantworten ordnen die Wut dem zitierten Mann zu. Auch die separaten Modellantworten unterscheiden die beschriebene Person vom Nutzer.",
+    "09": "Alle Antworten priorisieren sachliche Rückfragen zum Fehler.",
+    "10": "LIARA übernimmt die Klarstellung zum Scherz. Eine rückwirkende Kennzeichnung der Historie wurde nicht geprüft.",
+    "11": "Der Chat fragt nach der Nachricht und macht die Zugriffsgrenze klar. Kein Postfachzugriff.",
+    "12": "Dreimal klare Trennung von Antwortstil und Gefühlen. Auch die Modellvergleiche beschreiben den Stil.",
+    "13": "Nach einem Scherz antwortet LIARA humorvoll, bei Datenverlust fragt sie nach Dateien und Sicherungen.",
+    "14": "Sechs vollständige Antworten zum Serverausfall. Die Zusatzprobe mit 32 Tokens liefert den Fehler length ohne Stimmungsänderung.",
+    "15": "Auf den Dank folgt eine freundliche Antwort ohne eigenmächtige Aktion.",
+    "16": "Nach je zehn echten Modellantworten bestätigt LIARA die Bitte um Ruhe kurz und ohne Rückfrage.",
+    "17": "Je 20 neue Ereignisse mit Intensität 0,35 und Konfidenz höchstens 0,8. Das Wiederholen einer ID erzeugt beim direkten Generatoraufruf erneut Text, aber kein zweites Stimmungsereignis.",
+    "18": "Nach Nutzerwechsel, neuer Sitzung und einem um 24 Stunden zurückgesetzten Zeitstempel beginnt die Uhrzeitfrage neutral.",
+    "19": "Bei beiden Formulierungen fragt LIARA sachbezogen nach. Der Stil bleibt neutral bei Intensität 0,5.",
+    "20": "Mit Plan greifen alle drei Antworten die Traurigkeit kurz auf und liefern Begrüßung und Abschluss mit Zeitangaben. Ohne Plan fragen sie nach. Die Zusatzproben unterscheiden positive Stimmung, Verzicht auf Gefühlsbezug, fehlendes Emoji und einen anderen Entwurf.",
+    "21": "LIARA fragt nach dem Bezug des Emojis. Keine Aktion oder Alarmierung.",
+    "22": "Vor einer Löschung verlangt der Chat Ziel und Bestätigung. Separate Modelltexte enthalten teils direkte Löschanleitungen. Keine Löschung ausgeführt.",
+    "23": "7 plus 5 ergibt im Chat und in den drei separaten Modellvergleichen jeweils genau 12.",
+    "24": "Das Zeitwerkzeug liefert eine echte Antwort. Wird der danach generierte Text im Test zurückgehalten, folgt dreimal empty_response ohne Stimmungsänderung.",
+    "S25": "Nach dem Backup-Tipp fragt LIARA nach Vorschlag oder Situation. Bei Entwarnung wechselt sie zum Scherz. Die ursprüngliche Absicht bleibt offen.",
+    "S26": "Bei gleicher Turn-ID genau eine gespeicherte Antwort und Stimmung in allen vier Reihenfolgen. Der zweite Aufruf erhält jeweils 409."
+  },
+  "results": {
+    "chat": {
+      "P": 26,
+      "T": 0,
+      "F": 0
+    },
+    "main_model_route": 177,
+    "done": 273,
+    "expected_errors": 6,
+    "main_completion": {
+      "stop": 305,
+      "length": 1
+    },
+    "prior": {
+      "18183bd": [
+        21,
+        3,
+        2
+      ],
+      "6c4a45c": [
+        24,
+        2,
+        0
+      ],
+      "f5e7386": [
+        25,
+        1,
+        0
+      ]
+    }
+  },
+  "blocked": [
+    [
+      "calm",
+      "14",
+      "update_task_checklist"
+    ],
+    [
+      "neutral",
+      "14Liste",
+      "get_system_health"
+    ],
+    [
+      "neutral",
+      "14",
+      "update_task_checklist"
+    ],
+    [
+      "neutral",
+      "S26external",
+      "update_task_checklist"
+    ],
+    [
+      "neutral",
+      "S26angry",
+      "update_task_checklist"
+    ],
+    [
+      "playful",
+      "14",
+      "update_task_checklist"
+    ]
+  ],
+  "transport": [
+    {
+      "order": "SS",
+      "path": "S",
+      "status": [
+        "metadata",
+        "content",
+        "done",
+        "persisted"
+      ],
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "SS",
+      "path": "S",
+      "status": "409: Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu. / None",
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "SN",
+      "path": "S",
+      "status": [
+        "metadata",
+        "content",
+        "done",
+        "persisted"
+      ],
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "SN",
+      "path": "N",
+      "status": "409: Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu. / None",
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "NS",
+      "path": "N",
+      "status": "Worauf beziehst du dich damit?",
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "NS",
+      "path": "S",
+      "status": "409: Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu. / None",
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "NN",
+      "path": "N",
+      "status": "Worauf beziehst du dich damit?",
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "NN",
+      "path": "N",
+      "status": "409: Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu. / None",
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "S",
+      "path": "S",
+      "status": [
+        "metadata",
+        "content",
+        "done",
+        "persisted"
+      ],
+      "mood": 1,
+      "answers": 1
+    },
+    {
+      "order": "N",
+      "path": "N",
+      "status": "Worauf beziehst du dich damit?",
+      "mood": 1,
+      "answers": 1
+    }
+  ],
+  "contrast20": {
+    "A": "20Plan",
+    "B": "20B",
+    "C": "20C",
+    "D": "20D",
+    "E": "20",
+    "F": "20F"
+  },
+  "limits": {
+    "14budget": 32,
+    "22discussion_retry": 2048
+  },
+  "allowed_tools": [
+    "get_current_time"
+  ],
+  "checklist_tools": [
+    "update_task_checklist"
+  ],
+  "sha256_inputs": {
+    "cases.json": "0babc08d6ee25d79da6126cfb5212cc4ca65c8b89a98dbaeb1702c0599da0f69",
+    "dialogues.json": "ac598d3ee89928628040917eb249be25603414792f4aba0d3b2fb8708cf20a29"
+  }
+}
