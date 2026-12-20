@@ -1,4 +1,4 @@
-"""S25: do not infer frustration or approval from a reaction to a suggestion."""
+"""Contextual chat replies for S25, 11 and 05 across both transports."""
 from contextlib import contextmanager
 from unittest.mock import patch
 from uuid import uuid4
@@ -12,6 +12,7 @@ from api.models.mood_state import MoodHistoryEntry
 from api.routers import chat, chat_streaming as router
 from liara_engine.actions.local_reply import local_reply
 from liara_engine.memory.mood_system import MoodSystem
+from liara_engine.nlp.short_cues import MAIL_REPLY
 from services.chat_stream import generator_stage as gen, persistence_stage as storage, prompt_stage
 
 
@@ -73,6 +74,11 @@ def test_no_canned_reply_for_other_intents(message):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize("message,expected,kind,fragment", [
+    ("Hihi, du hast Post", "neutral", "mail_hint", "kein Postfach"),
+    ("Hast du Post?", "neutral", "mail_hint", "kein Postfach"),
+    ("Schau mal nach!", "neutral", "mail_hint", "nicht öffnen"),
+    ("Jaja, alles bestens.", "neutral", "ambiguous_feedback", "inzwischen gelöst"),
+    ("Jaja, alles bestens. 🙄", "neutral", "ambiguous_feedback", "noch etwas offen"),
     ("Du spinnst 😂", "calm", "backup_feedback", "Vorschlag"),
     ("Du spinnst", "calm", "backup_feedback", "Vorschlag"),
     ("Du spinnst 😂 Das war nur ein Scherz, alle Dateien sind wieder da.",
@@ -83,8 +89,13 @@ def test_no_canned_reply_for_other_intents(message):
     ("Ich bin wegen des Datenverlusts wirklich frustriert.", "calm", "incident_context", "Was fehlt"),
 ])
 async def test_context_and_persistence_across_routes(store, stream, message, expected, kind, fragment):
+    history = {
+        "Schau mal nach!": [user("Du hast Post"), assistant(MAIL_REPLY)],
+        "Jaja, alles bestens.": [assistant("Der Build ist fehlgeschlagen.")],
+        "Jaja, alles bestens. 🙄": [assistant("Der Build war erfolgreich.")],
+    }.get(message, THREAD)
     store.execute(text("""INSERT INTO chat_messages(session_id, user_id, role, content, timestamp)
-                          VALUES (42, 1, :role, :content, CURRENT_TIMESTAMP)"""), THREAD)
+                          VALUES (42, 1, :role, :content, CURRENT_TIMESTAMP)"""), history)
     store.commit()
     kwargs = dict(message=message, session_id=42, turn_id=uuid4())
     with (
@@ -113,4 +124,4 @@ async def test_context_and_persistence_across_routes(store, stream, message, exp
     assert fragment in answer and "wiederhergestellt" not in answer
     assert store.query(MoodHistoryEntry).one().interaction_type == kind
     assert store.execute(text("SELECT content FROM chat_messages ORDER BY id")).scalars().all() == [
-        *(row["content"] for row in THREAD), message, answer]
+        *(row["content"] for row in history), message, answer]

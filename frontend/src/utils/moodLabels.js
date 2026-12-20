@@ -10,6 +10,7 @@ const interactions = {
   work_focused: 'Arbeitsauftrag', seeking_help: 'Bitte um Hilfe',
   not_addressed: 'Ärger ohne Bezug zu LIARA', unclear_emoji: 'Emoji mit unklarem Bezug',
   backup_feedback: 'Rückfrage zum Backup-Vorschlag',
+  mail_hint: 'Hinweis auf Post', ambiguous_feedback: 'Mehrdeutige Rückmeldung',
   incident_context: 'Hinweis auf Datenverlust', playful_reply: 'Neckerei nach einem Scherz',
   positive_feedback: 'Positives Feedback', negative_feedback: 'Kritisches Feedback',
 };

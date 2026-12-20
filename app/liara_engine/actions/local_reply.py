@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from operator import add, mul, sub
 
 from liara_engine.nlp.sentiment_analyzer import speaker_text, tone_signal
+from liara_engine.nlp.short_cues import cue_reply, short_cue
 from liara_engine.nlp.teasing import reaction
 
 
@@ -42,6 +43,8 @@ _CALC = re.compile(
 
 
 def local_reply(message: str, *, history=None) -> LocalReply | None:
+    if kind := short_cue(message, history):
+        return LocalReply(kind, cue_reply(kind, message, history))
     cue = reaction(message, history)
     if cue:
         return LocalReply(cue.interaction, cue.reply) if cue.reply else None

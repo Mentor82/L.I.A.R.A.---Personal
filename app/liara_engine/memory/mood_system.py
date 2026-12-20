@@ -20,6 +20,7 @@ from sqlalchemy import text
 
 from core.database import SessionLocal
 from liara_engine.actions.local_reply import local_reply
+from liara_engine.nlp.short_cues import CUE_HINTS, needs_cue_context, short_cue
 from liara_engine.nlp.teasing import TEASING, bare_reaction, loss_report, reaction
 from api.models.mood_state import UserMoodState, MoodHistoryEntry
 from liara_engine.nlp.sentiment_analyzer import (
@@ -52,6 +53,8 @@ class InteractionType(str, Enum):
     NEGATIVE_FEEDBACK = "negative_feedback"
     NOT_ADDRESSED = "not_addressed"
     UNCLEAR_EMOJI = "unclear_emoji"
+    MAIL_HINT = "mail_hint"
+    AMBIGUOUS_FEEDBACK = "ambiguous_feedback"
     BACKUP_FEEDBACK = "backup_feedback"
     INCIDENT_CONTEXT = "incident_context"
     PLAYFUL_REPLY = "playful_reply"
@@ -81,6 +84,8 @@ INTERACTION_MOOD_MAP = {
     InteractionType.NEGATIVE_FEEDBACK: MoodState.CALM,
     InteractionType.NOT_ADDRESSED: MoodState.CALM,
     InteractionType.UNCLEAR_EMOJI: MoodState.NEUTRAL,
+    InteractionType.MAIL_HINT: MoodState.NEUTRAL,
+    InteractionType.AMBIGUOUS_FEEDBACK: MoodState.NEUTRAL,
     InteractionType.INCIDENT_CONTEXT: MoodState.CALM,
     InteractionType.BACKUP_FEEDBACK: MoodState.CALM,
     InteractionType.PLAYFUL_REPLY: MoodState.PLAYFUL,
@@ -103,6 +108,8 @@ _RESPONSE_HINTS = {
         "der Betaversion. 😄“ Kein Dank, keine Wertung als Lob oder Beleidigung, keine Rückfrage."
     ),
     InteractionType.UNCLEAR_EMOJI: UNCLEAR_EMOJI_PROMPT,
+    InteractionType.MAIL_HINT: CUE_HINTS["mail_hint"],
+    InteractionType.AMBIGUOUS_FEEDBACK: CUE_HINTS["ambiguous_feedback"],
     InteractionType.INCIDENT_CONTEXT: (
         "Greife den geschilderten Datenverlust ausdrücklich auf. Frage konkret nach den "
         "fehlenden Dateien oder der letzten intakten Sicherung. Beispiel: „Welche Dateien "
@@ -407,11 +414,13 @@ class MoodSystem:
 
     @staticmethod
     def needs_context(message: str) -> bool:
-        return bool(TEASING.search(speaker_text(message).casefold()))
+        return needs_cue_context(message) or bool(TEASING.search(speaker_text(message).casefold()))
 
     @staticmethod
     def detect_interaction_type(message: str, history=None) -> InteractionType:
         """Choose LIARA's response style, not a diagnosis of the speaker."""
+        if kind := short_cue(message, history):
+            return InteractionType(kind)
         text = speaker_text(message).casefold()
         if not text:
             return InteractionType.NEUTRAL

@@ -10,6 +10,8 @@ from typing import Dict
 from datetime import datetime
 import re
 
+from liara_engine.nlp.short_cues import CUE_HINTS, short_cue
+
 
 class SentimentCategory(str, Enum):
     """Sentiment-Kategorien für User-Input."""
@@ -224,6 +226,8 @@ class SentimentAnalyzer:
             - indicators: Gefundene Indikatoren
             - emotion_intensity: Intensität (0.0-1.0)
         """
+        if cue := short_cue(text or ''):
+            return {**self._neutral_response(), 'signal': cue}
         text = speaker_text(text or '')
         if not text:
             return self._neutral_response()
@@ -385,6 +389,8 @@ class SentimentAnalyzer:
         Returns:
             Modifier-String für System-Prompt
         """
+        if sentiment_result.get("signal") in CUE_HINTS:
+            return CUE_HINTS[sentiment_result["signal"]]
         if sentiment_result.get("signal") == "unclear_emoji":
             return UNCLEAR_EMOJI_PROMPT
         if sentiment_result.get("signal") == "not_addressed":

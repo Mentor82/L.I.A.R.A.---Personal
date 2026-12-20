@@ -33,6 +33,7 @@ from liara_engine.actions.intent_detector import get_intent_detector
 from liara_engine.actions.note_intent import note_intent
 from liara_engine.actions.task_intent import task_intent
 from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer
+from liara_engine.nlp.short_cues import needs_cue_context
 from liara_engine.memory.mood_system import MoodSystem
 from services.config_service import get_config_service
 from services.embedding_service import get_embedding_service
@@ -68,6 +69,7 @@ from services.chat_stream.lock_guard import (
 from services.chat_stream.prompt_stage import (
     SEARCH_INTENTS,
     HISTORY_TURNS_LIMIT,
+    load_canonical_history,
     get_location_context,
     perform_web_search,
     _build_agent_step_label,
@@ -133,6 +135,10 @@ async def stream_chat(
 
     # A scoped request (even one starting with "Okay") is not a rating.
     direct = local_reply(request.message)
+    if not direct and request.session_id and needs_cue_context(request.message):
+        # A bare "Schau nach" only refers to mail after our own mailbox reply.
+        previous = load_canonical_history(db, request.session_id, user_id=current_user.id, limit=1)
+        direct = local_reply(request.message, history=previous)
     if not direct and request.session_id and user_prefs['memory_enabled']:
         try:
             neo4j_outcome = get_neo4j_service()

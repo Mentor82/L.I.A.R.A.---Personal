@@ -1,4 +1,5 @@
 import { sessionFetch } from './sessionFetch.js';
+import { interactionLabel } from '../utils/moodLabels.js';
 
 /**
  * Sentiment Analysis Service - Live Stimmungserkennung
@@ -179,6 +180,7 @@ export function formatSentiment(sentiment) {
     color: SENTIMENT_COLORS[sentiment.category] || '#94a3b8',
     categoryText: ({
       unclear_emoji: 'Bezug unklar', not_addressed: 'Ärger ohne Bezug zu LIARA',
+      mail_hint: interactionLabel('mail_hint'), ambiguous_feedback: interactionLabel('ambiguous_feedback'),
     })[sentiment.signal] ?? ({
       very_positive: 'Sehr positiv', positive: 'Positiv', neutral: 'Neutral',
       negative: 'Kritisch', very_negative: 'Sehr negativ', anxious: 'Angespannt',
