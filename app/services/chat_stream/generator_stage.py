@@ -26,7 +26,6 @@ from services.task_splitter import TaskBlockExtractor, parse_task_items
 from services.thinking_splitter import ThinkingSplitter
 from services.tool_executor import get_tool_executor
 from services.tool_parser import ToolCall, get_tool_parser
-from services.tool_registry import get_tool_registry
 from services.toolcall_splitter import ToolCallBlockExtractor
 from services.workspace_artifact_splitter import WorkspaceArtifactBlockExtractor, parse_workspace_artifact
 from services.workspace_artifacts import save_artifact
@@ -49,8 +48,6 @@ from services.chat_stream.prompt_stage import (
 from services.chat_stream.persistence_stage import (
     persist_user_turn_under_lock,
     persist_assistant_turn,
-    load_structured_session_state,
-    persist_structured_session_state,
 )
 from services.chat_persistence import persist_assistant_message
 from services.chat_stream.generator_helpers import (
@@ -58,36 +55,12 @@ from services.chat_stream.generator_helpers import (
     _append_linep_tool_call,
     _handle_workspace_artifact_blocks,
     calculate_usage_stats,
+    web_search_events,
 )
-from services.context import ContextBudgetManager
+from services.chat_stream.request_stage import chat_tools, ollama_payload, prepare_context
 
 logger = logging.getLogger(__name__)
 mlogger = get_mirko_logger()
-
-
-async def _run_background_context_compaction(
-    session_id: int, turns: List[Dict], base_state, model: str
-) -> None:
-    """
-    Holt sich per echtem LLM-Aufruf (StructuredCompactor.compact_via_llm)
-    eine bessere Verdichtung derselben Turns, die gerade schon per Heuristik
-    persistiert wurden, und schreibt sie nach. Läuft komplett im Hintergrund -
-    blockiert nie eine Chat-Antwort. Lädt den State direkt vor dem Schreiben
-    nochmal frisch, statt den übergebenen base_state blind zu überschreiben,
-    damit ein inzwischen schon gelandeter Heuristik-Write (oder ein paralleler
-    Compaction-Lauf) nicht verloren geht - merge() entfernt ohnehin nie etwas.
-    """
-    if not turns:
-        return
-    try:
-        from services.context.structured_compactor import StructuredCompactor
-
-        latest = await asyncio.to_thread(load_structured_session_state, session_id)
-        merge_base = latest or base_state
-        enriched = await StructuredCompactor.compact_via_llm(turns, merge_base)
-        await asyncio.to_thread(persist_structured_session_state, session_id, enriched)
-    except Exception as e:
-        logger.error(f"Background context compaction failed for session {session_id}: {e}")
 
 
 async def stream_ollama_response(
@@ -204,62 +177,14 @@ async def stream_ollama_response(
         vision_context=vision_context,
     )
 
-    user_turn_content = message
-    if vision_context:
-        user_turn_content = f"{vision_context}\n\nAktuelle Frage zum Bild: {message}" if message else vision_context
-
-    messages = [
-        {"role": "system", "content": system_prompt},
-        *(conversation_history or []),
-        {"role": "user", "content": user_turn_content}
-    ]
-
-    # Dynamisches 4-Schichten Context-Budgeting & Rolling Compaction
-    persisted_state = None
-    if session_id is not None:
-        persisted_state = await asyncio.to_thread(load_structured_session_state, session_id)
-
-    context_res = ContextBudgetManager.process_turn_context(
-        messages=messages,
-        model_name=model,
-        session_state=persisted_state,
-        memory_items=memory_context
+    context_res = await prepare_context(
+        system_prompt, conversation_history, message, vision_context, session_id, model, memory_context
     )
     messages = context_res.messages
     if context_res.memory_items is not None:
         memory_context = context_res.memory_items
 
-    # Ein neuer Kompaktierungs-Schub ist passiert, wenn last_compacted_turn_index
-    # gegenüber dem geladenen Stand gewachsen ist. Sofort den (billigen)
-    # Heuristik-Stand persistieren, damit last_compacted_turn_index in jedem
-    # Fall vorrückt - unabhängig davon, ob der Hintergrund-LLM-Abgleich klappt.
-    # Beides läuft als Fire-and-Forget-Task, blockiert diese Antwort nicht.
-    prior_index = persisted_state.last_compacted_turn_index if persisted_state else 0
-    if session_id is not None and context_res.session_state.last_compacted_turn_index > prior_index:
-        asyncio.create_task(
-            asyncio.to_thread(persist_structured_session_state, session_id, context_res.session_state)
-        )
-        asyncio.create_task(
-            _run_background_context_compaction(
-                session_id, context_res.newly_compacted_turns, context_res.session_state, model
-            )
-        )
-
-    ollama_tools = None
-    if supports_tools:
-        # web_search/workspace_propose_change are hidden here (not
-        # unregistered - other callers like the Agent Hub profiles still see
-        # them where relevant) so the model reaches for delegate_research/
-        # delegate_code_task instead: a single-shot tool call for "search
-        # the web" or "write this file" doesn't get the multi-step
-        # analyze-then-act loop those tasks usually need, and prompt-level
-        # steering alone proved unreliable earlier this session (native tool
-        # exposure is the one lever that actually holds).
-        from services.tool_registry import CHAT_DELEGATION_EXCLUDED_TOOLS
-        ollama_tools = get_tool_registry().get_tools_for_ollama(
-            exclude=CHAT_DELEGATION_EXCLUDED_TOOLS
-        )
-        logger.info("Native tools enabled for model '%s' (%d tools, user_id=%s, session_id=%s)", model, len(ollama_tools), user_id, session_id)
+    ollama_tools = chat_tools(supports_tools, model, user_id, session_id)
 
     full_response_text = ""
     full_thinking_text = ""
@@ -303,7 +228,7 @@ async def stream_ollama_response(
 
         if action_result:
             yield f"data: {json.dumps({'type': 'action_result', 'result': action_result})}\n\n"
-            if action_result.get('success'):
+            if action_result.get('success') or action_result.get('needs_clarification'):
                 confirmation_text = action_result.get('message', 'Aktion erfolgreich ausgeführt')
                 if user_id and session_id:
                     db_shortcut = SessionLocal()
@@ -312,26 +237,11 @@ async def stream_ollama_response(
                     finally:
                         db_shortcut.close()
                 yield f"data: {json.dumps({'type': 'content', 'text': confirmation_text})}\n\n"
-                yield f"data: {json.dumps({'type': 'done', 'action_executed': True})}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'action_executed': bool(action_result.get('success'))})}\n\n"
                 return
 
-        if web_search_intent:
-            yield f"data: {json.dumps({'type': 'web_search', 'intent': web_search_intent, 'search_type': web_search_type})}\n\n"
-            if web_search_type == 'web' and web_search_data:
-                web_source_items = [
-                    {
-                        "id": f"source-{i}",
-                        "title": s.get("title", ""),
-                        "url": s.get("url", ""),
-                        "domain": s.get("domain", ""),
-                        "published_at": s.get("published_at"),
-                        "dated": s.get("dated", False)
-                    }
-                    for i, s in enumerate(web_search_data.get("sources", []))
-                ]
-                yield f"data: {json.dumps({'type': 'web_sources', 'items': web_source_items})}\n\n"
-            elif web_search_data:
-                yield f"data: {json.dumps({'type': 'web_results', 'results': web_search_data, 'search_type': web_search_type, 'risk_score': web_search_risk_score or 0})}\n\n"
+        for event in web_search_events(web_search_intent, web_search_type, web_search_data, web_search_risk_score):
+            yield event
 
         MAX_AGENT_ITERATIONS = 3
         agent_tool_used = False
@@ -364,18 +274,7 @@ async def stream_ollama_response(
                     "content": "Es sind keine weiteren Tool-Aufrufe mehr möglich. Bitte beantworte die ursprüngliche Frage jetzt direkt mit den bisher erhaltenen Informationen."
                 })
 
-            payload = {
-                "model": model,
-                "messages": messages,
-                "stream": True,
-                "options": {
-                    "temperature": temperature,
-                    "num_predict": num_predict,
-                    "repeat_penalty": 1.1
-                }
-            }
-            if iteration_tools:
-                payload["tools"] = iteration_tools
+            payload = ollama_payload(model, messages, temperature, num_predict, iteration_tools)
 
             thinking_splitter = ThinkingSplitter()
             task_extractor = TaskBlockExtractor()

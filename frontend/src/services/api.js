@@ -4,6 +4,9 @@
  * Kommuniziert mit dem FastAPI Backend über Vite Proxy (/api -> localhost:8100)
  */
 
+import { sessionFetch } from './sessionFetch.js';
+export { refreshAccessToken } from './sessionFetch.js';
+
 export const API_BASE = '/api';
 
 /**
@@ -20,116 +23,14 @@ async function parseJsonSafe(response) {
  * Generic fetch wrapper mit Error Handling und Authentication
  */
 export async function apiFetch(endpoint, options = {}) {
-  try {
-    // Get JWT token from localStorage
-    const token = localStorage.getItem('liara_token');
-    
-    // Build headers with authentication
-    const headers = {
-      'Content-Type': 'application/json',
-      ...options.headers,
-    };
-    
-    // Add Authorization header if token exists
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-    
-    const response = await fetch(`${API_BASE}${endpoint}`, {
-      headers,
-      ...options,
-    });
-
-    // Handle 401 Unauthorized - try to refresh token
-    if (response.status === 401 && !endpoint.includes('/auth/')) {
-      console.warn('Token expired - attempting refresh');
-      
-      const refreshed = await refreshAccessToken();
-      if (refreshed) {
-        // Retry original request with new token
-        const newToken = localStorage.getItem('liara_token');
-        headers['Authorization'] = `Bearer ${newToken}`;
-        
-        const retryResponse = await fetch(`${API_BASE}${endpoint}`, {
-          headers,
-          ...options,
-        });
-        
-        if (retryResponse.ok) {
-          return await parseJsonSafe(retryResponse);
-        }
-      }
-      
-      // Refresh failed - clear and reload
-      console.warn('Token refresh failed - forcing re-login');
-      localStorage.removeItem('liara_token');
-      localStorage.removeItem('liara_refresh_token');
-      localStorage.removeItem('liara_user');
-      window.location.reload();
-      throw new Error('Authentication required');
-    }
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.detail || `API Error: ${response.status} ${response.statusText}`);
-    }
-
-    return await parseJsonSafe(response);
-  } catch (error) {
-    console.error('API Fetch Error:', error);
-    throw error;
+  const headers = new Headers(options.headers);
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const response = await sessionFetch(API_BASE + endpoint, { ...options, headers });
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || `API Error: ${response.status} ${response.statusText}`);
   }
-}
-
-let inFlightRefreshPromise = null;
-
-/**
- * Refresh access token using refresh token.
- * Prevents concurrent refresh races by returning the in-flight Promise if active.
- * @returns {Promise<boolean>} true if successful
- */
-export async function refreshAccessToken() {
-  if (inFlightRefreshPromise) {
-    return inFlightRefreshPromise;
-  }
-
-  inFlightRefreshPromise = (async () => {
-    try {
-      const refreshToken = localStorage.getItem('liara_refresh_token');
-      if (!refreshToken) {
-        return false;
-      }
-      
-      const response = await fetch(`${API_BASE}/auth/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      });
-      
-      if (!response.ok) {
-        return false;
-      }
-      
-      const data = await response.json();
-      
-      // Store new tokens
-      localStorage.setItem('liara_token', data.access_token);
-      if (data.refresh_token) {
-        localStorage.setItem('liara_refresh_token', data.refresh_token);
-      }
-      localStorage.setItem('liara_user', JSON.stringify(data.user));
-      
-      console.log('Token refreshed successfully');
-      return true;
-    } catch (error) {
-      console.error('Token refresh failed:', error);
-      return false;
-    } finally {
-      inFlightRefreshPromise = null;
-    }
-  })();
-
-  return inFlightRefreshPromise;
+  return parseJsonSafe(response);
 }
 
 /**
@@ -254,23 +155,23 @@ export const tasksAPI = {
   /**
    * Hole alle Tasks mit optionalen Filtern
    */
-  async getAll(filters = {}) {
+  async getAll(filters = {}, { signal } = {}) {
     const params = new URLSearchParams(filters);
-    return apiFetch(`/tasks/?${params}`);
+    return apiFetch(`/tasks/?${params}`, { signal });
   },
 
   /**
    * Hole Tasks für heute
    */
-  async getDaily() {
-    return apiFetch('/tasks/daily');
+  async getDaily({ signal } = {}) {
+    return apiFetch('/tasks/daily', { signal });
   },
 
   /**
    * Hole Tasks für diese Woche
    */
-  async getWeekly() {
-    return apiFetch('/tasks/weekly');
+  async getWeekly({ signal } = {}) {
+    return apiFetch('/tasks/weekly', { signal });
   },
 
   /**
@@ -329,9 +230,9 @@ export const calendarAPI = {
   /**
    * Hole alle Events mit Filtern
    */
-  async getAll(filters = {}) {
+  async getAll(filters = {}, { signal } = {}) {
     const params = new URLSearchParams(filters);
-    return apiFetch(`/calendar/?${params}`);
+    return apiFetch(`/calendar/?${params}`, { signal });
   },
 
   /**
@@ -582,10 +483,7 @@ export const codeExecAPI = {
    * Lädt eine Workspace-Datei herunter (Blob, kein JSON - apiFetch passt hier nicht).
    */
   async downloadFile(sessionId, filename) {
-    const token = localStorage.getItem('liara_token');
-    const response = await fetch(`${API_BASE}/code-exec/sessions/${sessionId}/files/${encodeWorkspacePath(filename)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const response = await sessionFetch(`${API_BASE}/code-exec/sessions/${sessionId}/files/${encodeWorkspacePath(filename)}`);
     if (!response.ok) {
       throw new Error(`Download fehlgeschlagen: ${response.status}`);
     }
@@ -618,19 +516,13 @@ export const workspaceAPI = {
   },
 
   async getFileContent(sessionId, filename) {
-    const token = localStorage.getItem('liara_token');
-    const response = await fetch(`${API_BASE}/code-exec/sessions/${sessionId}/files/${encodeWorkspacePath(filename)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const response = await sessionFetch(`${API_BASE}/code-exec/sessions/${sessionId}/files/${encodeWorkspacePath(filename)}`);
     if (!response.ok) throw new Error(`Datei konnte nicht geladen werden: ${response.status}`);
     return response.text();
   },
 
   async getFileBlob(sessionId, filename) {
-    const token = localStorage.getItem('liara_token');
-    const response = await fetch(`${API_BASE}/code-exec/sessions/${sessionId}/files/${encodeWorkspacePath(filename)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const response = await sessionFetch(`${API_BASE}/code-exec/sessions/${sessionId}/files/${encodeWorkspacePath(filename)}`);
     if (!response.ok) throw new Error(`Datei konnte nicht geladen werden: ${response.status}`);
     return response.blob();
   },
@@ -650,13 +542,11 @@ export const workspaceAPI = {
   },
 
   async uploadFiles(sessionId, fileList, folder = '') {
-    const token = localStorage.getItem('liara_token');
     const formData = new FormData();
     for (const file of fileList) formData.append('files', file);
     formData.append('folder', folder);
-    const response = await fetch(`${API_BASE}/workspace/sessions/${sessionId}/upload`, {
+    const response = await sessionFetch(`${API_BASE}/workspace/sessions/${sessionId}/upload`, {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
       body: formData,
     });
     if (!response.ok) {

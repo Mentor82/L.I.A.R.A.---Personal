@@ -14,6 +14,7 @@ import WorkspacePreview from './WorkspacePreview';
 import EditorPane from './EditorPane';
 import WorkspaceContextMenu from './WorkspaceContextMenu';
 import './WorkspacePage.css';
+import './WorkspaceEditor.css';
 
 const PROPOSAL_ACTION_LABELS = {
   create: 'Neu anlegen',

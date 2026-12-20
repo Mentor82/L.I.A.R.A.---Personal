@@ -4,9 +4,11 @@ Erkennt User-Intents und führt Aktionen aus (Calendar, Tasks, Notes)
 """
 
 import re
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple
-import json
+from datetime import datetime
+from typing import Dict, Optional
+
+from .task_intent import task_details, task_intent
+from .event_time import parse_event_time, without_schedule
 
 
 class IntentDetector:
@@ -26,12 +28,6 @@ class IntentDetector:
     # were hijacking messages that were never asking to list/create a task.
     PATTERNS = {
         # List/Show Intents (müssen ZUERST geprüft werden)
-        'list_tasks': [
-            r'\b(?:zeig|show|liste|anzeig).*\b(?:task|aufgabe|todo|to-do)',
-            r'\b(?:welche|was für|meine).*\b(?:task|aufgabe|todo|to-do)',
-            r'\b(?:task|aufgabe|todo|to-do).*\b(?:liste|übersicht|anzeig)',
-            r'(?:was\s+muss\s+ich|was\s+ist\s+zu\s+tun)',
-        ],
         'list_events': [
             r'\b(?:zeig|show|liste|anzeig).*\b(?:termin|meeting|event|kalender)',
             r'\b(?:welche|was für|meine).*\b(?:termin|meeting|event)',
@@ -45,14 +41,10 @@ class IntentDetector:
         ],
         # Create Events (Termine & zeitgebundene Erinnerungen)
         'create_event': [
+            r'^\s*(?:bitte\s+)?erinnere?\s+mich\b.*?\bin\s+\d+\s*(?:stunden?|std|minuten?|min)\b',
             r'\b(?:erstell|mach|hinzufüg|neu|trag|plan|setz).*\b(?:termin|meeting|event|besprechung|kalender)',
             r'\b(?:termin|meeting|besprechung|event).*(?:morgen|übermorgen|heute|nächste|um\s+\d+|\d+:\d+|\d+\s*uhr)',
             r'\b(?:erinner|remind).*\b(?:mich|me).*(?:morgen|übermorgen|heute|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|um\s+\d+|\d+:\d+|\d+\s*uhr|am\s+\d+)',
-        ],
-        # Create Tasks (To-Dos)
-        'create_task': [
-            r'\b(?:erstell|mach|hinzufüg|neu|add|trag).*\b(?:task|aufgabe|todo|to-do)',
-            r'(?:muss|sollte|will)\s+(?:ich\s+)?(?:noch\s+)?(?:erledigen|machen|kaufen|besorgen)',
         ],
         # Create Notes (Notizen & allgemeine Erinnerungen/Gedächtnis)
         'create_note': [
@@ -70,6 +62,9 @@ class IntentDetector:
         Returns:
             Intent-Name oder None
         """
+        task = task_intent(message)
+        if task:
+            return task
         message_lower = message.lower()
         
         # Prüfe jeden Intent
@@ -122,7 +117,7 @@ class IntentDetector:
         
         # Pattern 3: Generische Orte (nur wenn kein Zeit-Keyword)
         if not location:
-            gen_match = re.search(r'(?:in|bei|at|@)\s+([A-Za-zäöüß]+)', message, re.IGNORECASE)
+            gen_match = re.search(r'(?:\b(?:in|bei|at)|@)\s+([A-Za-zäöüß]+)', message, re.IGNORECASE)
             if gen_match:
                 loc_candidate = gen_match.group(1)
                 # Filtere Zeit- und Trigger-Keywords
@@ -135,6 +130,7 @@ class IntentDetector:
         # Extrahiere Titel mit intelligenten Mustern
         title = None
         
+        subject = without_schedule(message)
         # Pattern 1: Expliziter Titel mit Anführungszeichen
         quoted_match = re.search(r'["\']([^"\']+)["\']', message)
         if quoted_match:
@@ -150,12 +146,12 @@ class IntentDetector:
             ]
             
             for pattern in context_patterns:
-                match = re.search(pattern, message, re.IGNORECASE)
+                match = re.search(pattern, subject, re.IGNORECASE)
                 if match:
                     candidate = match.group(1).strip()
                     # Filtere Trigger-Wörter und Zeit-Keywords raus
                     time_keywords = ['morgen', 'heute', 'übermorgen', 'nächste', 'woche']
-                    if candidate and len(candidate) > 2 and candidate.lower() not in ['der', 'die', 'das', 'in', 'bei', 'den', 'dem'] + time_keywords:
+                    if candidate and len(candidate) > 2 and candidate.lower() not in ['der', 'die', 'das', 'in', 'bei', 'den', 'dem', 'für', 'am'] + time_keywords:
                         title = candidate
                         break
         
@@ -166,11 +162,12 @@ class IntentDetector:
         # Pattern 4: Generischer Fallback
         if not title:
             # Entferne Trigger-Wörter und Zeit-Angaben
-            cleaned = re.sub(r'(?:erstell|mach|neu|add|hinzufüg|termin|meeting|event|besprechung|erinnere\s+mich\s+an|erinnere\s+mich|erinnerung)\s*', '', message, flags=re.IGNORECASE)
-            cleaned = re.sub(r'(?:morgen|heute|übermorgen|nächste\s+woche|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)\s*', '', cleaned, flags=re.IGNORECASE)
-            cleaned = re.sub(r'(?:um\s+)?\d{1,2}(?::\d{2})?\s*(?:uhr|h)?', '', cleaned, flags=re.IGNORECASE)
-            cleaned = re.sub(r'\s+', ' ', cleaned).strip()  # Mehrfach-Spaces entfernen
-            
+            cleaned = re.sub(
+                r"\b(?:erstelle?|mache?|neu(?:en|er|es)?|add|hinzufügen|einen?|termin|meeting|event|"
+                r"besprechung|erinnere?\s+mich(?:\s+an)?|erinnerung)\b", " ", subject, flags=re.IGNORECASE
+            )
+            cleaned = " ".join(cleaned.split()).strip(" :,-")
+
             # Auch Location aus Titel filtern wenn vorhanden
             if details['location']:
                 cleaned = cleaned.replace(details['location'], '').strip()
@@ -195,44 +192,8 @@ class IntentDetector:
         return details
     
     def extract_task_details(self, message: str) -> Dict:
-        """Extrahiert Task-Details aus Nachricht"""
-        details = {
-            'title': None,
-            'description': message,
-            'priority': 'medium',
-            'tags': []
-        }
-        
-        # Extrahiere Titel
-        title_patterns = [
-            r'(?:task|aufgabe|todo)\s+["\']?([^"\']+)["\']?',
-            r'["\']([^"\']+)["\']',
-        ]
-        
-        for pattern in title_patterns:
-            match = re.search(pattern, message, re.IGNORECASE)
-            if match:
-                details['title'] = match.group(1).strip()
-                break
-        
-        if not details['title']:
-            # Nutze ganzen Text als Titel (ohne Trigger-Wörter)
-            title = re.sub(r'(?:erstelle|mach|add|hinzufügen|neue)\s+(?:task|aufgabe|todo)', '', message, flags=re.IGNORECASE)
-            details['title'] = title.strip()[:200]
-        
-        # Erkenne Priorität
-        if re.search(r'(?:urgent|wichtig|asap|dringend|high)', message, re.IGNORECASE):
-            details['priority'] = 'high'
-        elif re.search(r'(?:später|someday|low|unwichtig)', message, re.IGNORECASE):
-            details['priority'] = 'low'
-        
-        # Extrahiere Tags
-        tags = re.findall(r'#(\w+)', message)
-        if tags:
-            details['tags'] = tags
-        
-        return details
-    
+        return task_details(message, datetime.now())
+
     def extract_note_details(self, message: str) -> Dict:
         """Extrahiert Notiz-Details aus Nachricht"""
         details = {
@@ -304,69 +265,11 @@ class IntentDetector:
         return details
     
     def _extract_time(self, message: str) -> Optional[Dict]:
-        """Extrahiert Zeitangaben aus Nachricht mit erweitertem Parsing"""
-        now = datetime.now()
-        base_date = now
-        
-        # Relative Zeit-Patterns (Reihenfolge wichtig!)
-        # "übermorgen" MUSS vor "morgen" geprüft werden
-        if re.search(r'übermorgen', message, re.IGNORECASE):
-            base_date = now + timedelta(days=2)
-        # "morgen"
-        elif re.search(r'morgen', message, re.IGNORECASE):
-            base_date = now + timedelta(days=1)
-        # "nächste Woche Montag" etc.
-        elif re.search(r'nächste\s+woche', message, re.IGNORECASE):
-            base_date = now + timedelta(days=7)
-            # TODO: Wochentag-Erkennung für v2.2
-        # "heute"
-        elif re.search(r'heute', message, re.IGNORECASE):
-            base_date = now
-        # Wenn nur Uhrzeit ohne Tag → heute
-        elif re.search(r'\d{1,2}(?::\d{2})?\s*(?:uhr|h)', message, re.IGNORECASE):
-            base_date = now
-        
-        # Extrahiere Uhrzeit mit mehreren Pattern-Varianten
-        time_patterns = [
-            r'um\s+(\d{1,2})(?::(\d{2}))?\s*(?:uhr)?',  # "um 14 Uhr", "um 14:30"
-            r'(\d{1,2}):(\d{2})\s*(?:uhr)?',            # "14:30 Uhr", "14:30"
-            r'(\d{1,2})\s*(?:uhr|h)(?!\d)',             # "14 Uhr", "14h"
-        ]
-        
-        hour = None
-        minute = 0
-        
-        for pattern in time_patterns:
-            time_match = re.search(pattern, message, re.IGNORECASE)
-            if time_match:
-                hour = int(time_match.group(1))
-                if time_match.lastindex >= 2 and time_match.group(2):
-                    minute = int(time_match.group(2))
-                break
-        
-        # Wenn Uhrzeit gefunden
-        if hour is not None:
-            # Validiere Stunde (0-23)
-            if 0 <= hour <= 23:
-                start_time = base_date.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                
-                # Standard-Dauer: 1 Stunde
-                # TODO v2.2: Dauer aus Text extrahieren ("2 Stunden", "30 Minuten")
-                end_time = start_time + timedelta(hours=1)
-                
-                return {
-                    'start': start_time.isoformat(),
-                    'end': end_time.isoformat()
-                }
-        
-        # Fallback: Keine Zeit gefunden → Default 9-10 Uhr
-        start_time = base_date.replace(hour=9, minute=0, second=0, microsecond=0)
-        end_time = start_time + timedelta(hours=1)
-        
-        return {
-            'start': start_time.isoformat(),
-            'end': end_time.isoformat()
-        }
+        try:
+            start, end = parse_event_time(message, datetime.now())
+        except (ValueError, OverflowError):
+            return None
+        return {"start": start.isoformat(), "end": end.isoformat()}
 
 
 # Singleton

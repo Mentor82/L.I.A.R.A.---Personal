@@ -27,6 +27,26 @@ from api.routers.chat_streaming import (
 
 class TestChatStreamingLock(unittest.IsolatedAsyncioTestCase):
 
+    async def test_invalid_calendar_time_returns_clarification_without_model_call(self):
+        action = {"success": False, "needs_clarification": True,
+                  "action": "create_event", "message": "Welche Uhrzeit meinst du?"}
+        with patch("api.routers.chat_streaming.MoodSystem") as mood, \
+             patch("services.chat_stream.generator_stage.SessionLocal"), \
+             patch("core.database.get_db_context") as db_context, \
+             patch("services.chat_stream.request_stage.load_structured_session_state", return_value=None), \
+             patch("services.chat_stream.generator_stage.cluster_configured", return_value=False), \
+             patch("services.chat_stream.generator_stage.model_supports_tools", new_callable=AsyncMock, return_value=False), \
+             patch("api.routers.chat_streaming.httpx.AsyncClient") as client:
+            mood.return_value.get_snapshot.return_value = {"mood": "neutral", "modifier": ""}
+            mood.detect_interaction_type.return_value = "chat"
+            db_context.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
+            stream = stream_ollama_response(message="Termin um 14:75", action_result=action,
+                                            user_id=None, session_id=None)
+            events = [json.loads(chunk[6:]) async for chunk in stream if chunk.startswith("data: ")]
+            self.assertEqual(events[-2], {"type": "content", "text": action["message"]})
+            self.assertEqual(events[-1], {"type": "done", "action_executed": False})
+            client.assert_not_called()
+
     def test_lock_constants(self):
         """Verify that lease TTL is short for fast crash-recovery, while acquire timeout allows long turns."""
         self.assertLessEqual(SESSION_GENERATION_LOCK_TTL, 120)  # Crash-recovery TTL <= 120s
@@ -425,7 +445,7 @@ class TestChatStreamingLock(unittest.IsolatedAsyncioTestCase):
         with patch("api.routers.chat_streaming.SESSION_GENERATION_LOCK_RENEW_INTERVAL", 0.02), \
              patch("services.chat_stream.generator_stage.SessionLocal") as session_factory, \
              patch("core.database.get_db_context") as db_context, \
-             patch("services.chat_stream.generator_stage.load_structured_session_state", return_value=None) as load_state, \
+             patch("services.chat_stream.request_stage.load_structured_session_state", return_value=None) as load_state, \
              patch("services.chat_stream.generator_stage.cluster_configured", return_value=False), \
              patch("services.chat_stream.generator_stage.linep_enabled", return_value=False), \
              patch("services.chat_stream.generator_stage.model_supports_tools", new_callable=AsyncMock, return_value=False):

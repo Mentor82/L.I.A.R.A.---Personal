@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react';
+import { sessionFetch } from '../../services/sessionFetch.js';
+import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import './RecentActivities.css';
 
@@ -7,27 +8,23 @@ const RecentActivities = ({ limit = 10 }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  const fetchActivities = async () => {
+  const fetchActivities = useCallback(async () => {
     try {
-      const token = localStorage.getItem('liara_token');
-      const response = await fetch(`/api/dashboard/activities?limit=${limit}`, {
-        headers: {
-          'Authorization': `Bearer ${token}`
-        }
-      });
+      const response = await sessionFetch(`/api/dashboard/activities?limit=${limit}`);
 
       if (!response.ok) {
         throw new Error('Failed to fetch activities');
       }
 
       const data = await response.json();
+      setError(null);
       setActivities(data);
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  };
+  }, [limit]);
 
   useEffect(() => {
     fetchActivities();
@@ -35,7 +32,7 @@ const RecentActivities = ({ limit = 10 }) => {
     // Auto-refresh every 30 seconds
     const interval = setInterval(fetchActivities, 30000);
     return () => clearInterval(interval);
-  }, [limit]);
+  }, [fetchActivities]);
 
   const formatTimestamp = (timestamp) => {
     const date = new Date(timestamp);

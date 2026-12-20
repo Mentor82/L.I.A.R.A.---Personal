@@ -6,7 +6,7 @@ import pytest
 from tests import test_chat_stream_e2e as stream_fixtures  # existing optional-service test doubles
 from services.agents import research_agent, code_agent
 from services.agents.agent_registry import AgentRegistry
-from services.chat_stream.generator_stage import _run_background_context_compaction
+from services.chat_stream.request_stage import _run_background_context_compaction
 from services.context.structured_compactor import StructuredSessionState
 
 
@@ -38,8 +38,8 @@ def test_agent_list_advertises_effective_cluster_default():
 async def test_background_compaction_does_not_forward_chat_model():
     state = StructuredSessionState()
     turns = [{"role": "user", "content": "remember"}]
-    with patch("services.chat_stream.generator_stage.load_structured_session_state", return_value=state), \
-         patch("services.chat_stream.generator_stage.persist_structured_session_state") as persist, \
+    with patch("services.chat_stream.request_stage.load_structured_session_state", return_value=state), \
+         patch("services.chat_stream.request_stage.persist_structured_session_state") as persist, \
          patch("services.context.structured_compactor.StructuredCompactor.compact_via_llm", new_callable=AsyncMock, return_value=state) as compact:
         await _run_background_context_compaction(1, turns, state, model="task:tool")
     compact.assert_awaited_once_with(turns, state)

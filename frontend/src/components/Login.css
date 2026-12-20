@@ -14,6 +14,9 @@
 ============================================================================= */
 
 .login-container {
+  /* The login surface stays dark even when the application uses light mode. */
+  --color-text: #f8fafc;
+  --color-text-muted: #cbd5e1;
   min-height: 100vh;
   min-height: 100dvh; /* Dynamic viewport height for mobile browsers */
   display: flex;
@@ -259,7 +262,7 @@
 .login-button {
   width: 100%;
   padding: 16px;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  background: linear-gradient(135deg, #4656bc 0%, #694092 100%);
   border: none;
   border-radius: 12px;
   color: var(--color-text);

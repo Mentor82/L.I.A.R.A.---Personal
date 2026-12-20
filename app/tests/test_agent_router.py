@@ -3,7 +3,7 @@ Integration Tests für den Agent Router von L.I.A.R.A.
 """
 import os
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Umgebungsvariablen & Mocks für isolierten Test-Runner
 os.environ["LIARA_SECRET_KEY"] = "test_secret_key_for_unit_tests_1234567890abcdef"
@@ -68,15 +68,10 @@ class MockRedisService:
 
 import unittest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from api.routers.agent_router import router as agent_router
 from core.dependencies import require_active_user
-from api.models.base_models import User
-import services.agent_task_store
-
-_mock_redis_svc = MockRedisService()
-services.agent_task_store.get_redis_service = lambda: _mock_redis_svc
+from core.database import get_db
 
 
 class MockUser:
@@ -91,7 +86,6 @@ def mock_require_active_user():
 
 
 import asyncio
-import httpx
 from httpx import ASGITransport, AsyncClient
 
 
@@ -119,6 +113,9 @@ class TestAgentRouter(unittest.TestCase):
         self.app = FastAPI()
         self.app.include_router(agent_router)
         self.app.dependency_overrides[require_active_user] = mock_require_active_user
+        # Use the registry's built-in profiles without a database or admin overrides.
+        self.app.dependency_overrides[get_db] = lambda: None
+        self.enterContext(patch("services.agent_task_store.get_redis_service", return_value=MockRedisService()))
         self.client = AsyncBridgeClient(self.app)
 
     def tearDown(self):
@@ -144,7 +141,8 @@ class TestAgentRouter(unittest.TestCase):
         res_unknown = self.client.post("/agents/run", json={"agent_id": "non_existing", "task": "Do something"})
         self.assertEqual(res_unknown.status_code, 400)
 
-    def test_start_and_get_task(self):
+    @patch("api.routers.agent_router._run_agent_task_worker")
+    def test_start_and_get_task(self, worker):
         # Gültigen Task starten
         res = self.client.post("/agents/run", json={"agent_id": "code", "task": "Prüfe Syntax von main.py"})
         self.assertEqual(res.status_code, 200)
@@ -152,6 +150,8 @@ class TestAgentRouter(unittest.TestCase):
         self.assertTrue(data["success"])
         self.assertIn("task_id", data)
         task_id = data["task_id"]
+        worker.assert_awaited_once()
+        self.assertEqual(worker.await_args.args[0], task_id)
 
         # Status abfragen
         res_status = self.client.get(f"/agents/tasks/{task_id}")

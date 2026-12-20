@@ -6,6 +6,7 @@ Führt erkannte Aktionen aus (Calendar, Tasks, Notes)
 from typing import Dict, Optional
 import logging
 from datetime import datetime
+from .task_intent import task_filters
 from api.models.base_models import Task, CalendarEvent, Note
 from services.memory_integration import store_in_4d_memory
 
@@ -26,11 +27,23 @@ class ActionExecutor:
             Erfolgs-Info mit Event-ID
         """
         try:
+            start_dt = datetime.fromisoformat(details.get("start_time") or "")
+            end_dt = datetime.fromisoformat(details.get("end_time") or "")
+            if end_dt <= start_dt:
+                raise ValueError("Invalid event interval")
+        except (TypeError, ValueError):
+            return {
+                "success": False, "action": "create_event", "needs_clarification": True,
+                "message": "Ich habe keinen Termin angelegt. Welches Datum, welche Uhrzeit "
+                           "und welche Dauer meinst du?",
+            }
+
+        try:
             event = CalendarEvent(
                 title=details.get('title', 'Neuer Termin'),
                 description=details.get('description', ''),
-                start_time=details.get('start_time'),
-                end_time=details.get('end_time'),
+                start_time=start_dt,
+                end_time=end_dt,
                 location=details.get('location'),
                 event_type=details.get('event_type', 'meeting'),
                 user_id=details.get('user_id', user_id)
@@ -60,10 +73,6 @@ class ActionExecutor:
                 logger.info(f"Event #{event.id} stored in 4D Memory")
             except Exception as e:
                 logger.warning(f"Failed to store event in 4D Memory: {e}")
-            
-            # Formatiere Start-Zeit für Bestätigung
-            start_dt = datetime.fromisoformat(details.get('start_time'))
-            time_str = start_dt.strftime('%d.%m.%Y um %H:%M Uhr')
             
             # Relative Zeit (morgen, heute, etc.)
             day_diff = (start_dt.date() - datetime.now().date()).days
@@ -107,8 +116,12 @@ class ActionExecutor:
         Returns:
             Erfolgs-Info mit Task-ID
         """
+        if details.get("clarification"):
+            return {"success": False, "action": "create_task", "needs_clarification": True,
+                    "message": "Ich habe keine Aufgabe angelegt. " + details["clarification"]}
         try:
             task = Task(
+                due_date=details.get("due_date"),
                 title=details.get('title', 'Neue Aufgabe'),
                 description=details.get('description', ''),
                 priority=details.get('priority', 'medium'),
@@ -134,6 +147,7 @@ class ActionExecutor:
                     additional_context={
                         'priority': task.priority,
                         'tags': task.tags,
+                        'due_date': task.due_date.isoformat() if task.due_date else None,
                         'completed': task.completed
                     }
                 )
@@ -147,17 +161,18 @@ class ActionExecutor:
                 'medium': ('🟡', 'Mittlere'),
                 'low': ('🟢', 'Niedrige')
             }
-            priority_emoji, priority_name = priority_map.get(task.priority, ('🟡', 'Mittlere'))
-            
+            priority_emoji, priority_name = priority_map.get(task.priority, priority_map["medium"])
+            message = f'✅ Aufgabe „{task.title}“ erstellt. {priority_emoji} {priority_name} Priorität.'
+            if task.due_date:
+                message += task.due_date.strftime(" Fällig am %d.%m.%Y um %H:%M Uhr.")
+            if task.tags:
+                message += " " + " ".join("#" + tag for tag in task.tags)
             return {
-                'success': True,
-                'action': 'create_task',
-                'task_id': task.id,
-                'title': task.title,
-                'priority': task.priority,
-                'message': f"✅ Task \"{task.title}\" wurde erstellt! {priority_emoji} {priority_name} Priorität"
+                "success": True, "action": "create_task", "task_id": task.id,
+                "title": task.title, "priority": task.priority, "tags": task.tags,
+                "due_date": task.due_date.isoformat() if task.due_date else None,
+                "message": message,
             }
-            
         except Exception as e:
             logger.error(f"Failed to create task: {e}")
             self.db.rollback()
@@ -231,55 +246,40 @@ class ActionExecutor:
                 'message': f"❌ Fehler beim Erstellen der Notiz: {str(e)}"
             }
     
-    async def execute_list_tasks(self, user_id: int) -> Dict:
-        """Liste alle Tasks des Users"""
+    async def execute_list_tasks(self, user_id: int, message: str = "") -> Dict:
+        """Count all matching tasks, showing a bounded preview per status."""
         try:
-            tasks = self.db.query(Task).filter(Task.user_id == user_id).order_by(Task.created_at.desc()).limit(20).all()
-            
-            if not tasks:
-                return {
-                    'success': True,
-                    'action': 'list_tasks',
-                    'count': 0,
-                    'message': "📋 Du hast noch keine Aufgaben erstellt."
-                }
-            
-            # Gruppiere nach Status
-            pending = [t for t in tasks if not t.completed]
-            completed = [t for t in tasks if t.completed]
-            
-            # Formatiere Ausgabe
-            lines = ["📋 **Deine Aufgaben:**\n"]
-            
-            if pending:
-                lines.append(f"**Offen ({len(pending)}):**")
-                for task in pending[:10]:
-                    priority_emoji = {'high': '🔴', 'medium': '🟡', 'low': '🟢'}.get(task.priority, '🟡')
-                    lines.append(f"{priority_emoji} {task.title}")
-            
-            if completed:
-                lines.append(f"\n**Erledigt ({len(completed)}):**")
-                for task in completed[:5]:
-                    lines.append(f"✅ {task.title}")
-            
-            return {
-                'success': True,
-                'action': 'list_tasks',
-                'count': len(tasks),
-                'pending': len(pending),
-                'completed': len(completed),
-                'message': '\n'.join(lines)
-            }
-            
-        except Exception as e:
-            logger.error(f"Failed to list tasks: {e}")
-            return {
-                'success': False,
-                'action': 'list_tasks',
-                'error': str(e),
-                'message': f"❌ Fehler beim Laden der Aufgaben: {str(e)}"
-            }
-    
+            return self._task_summary(user_id, message)
+        except Exception:
+            logger.exception("Failed to list tasks")
+            return {"success": False, "action": "list_tasks", "message": "Aufgaben konnten nicht geladen werden."}
+
+    def _task_summary(self, user_id, message):
+        filters = task_filters(message, datetime.now())
+        query = self.db.query(Task).filter(Task.user_id == user_id)
+        if "since" in filters:
+            query = query.filter(Task.due_date >= filters["since"])
+        if "before" in filters:
+            query = query.filter(Task.due_date < filters["before"])
+        counts = {"pending": 0, "completed": 0}
+        lines = []
+        for done, key, label, limit in ((False, "pending", "Offen", 10), (True, "completed", "Erledigt", 5)):
+            if filters.get("completed", done) != done:
+                continue
+            group = query.filter(Task.completed == done)
+            count = counts[key] = group.count()
+            if not count:
+                continue
+            lines.append(f"{label} ({count})")
+            rows = group.order_by(Task.due_date.asc().nullslast(), Task.id.desc()).limit(limit)
+            for task in rows:
+                due = task.due_date.strftime(" · %d.%m.%Y %H:%M") if task.due_date else ""
+                lines.append(f"• {task.title}{due}")
+            if count > limit:
+                lines.append(f"… und {count - limit} weitere")
+        return {"success": True, "action": "list_tasks", "count": sum(counts.values()), **counts,
+                "message": "\n".join(lines) or "Keine passenden Aufgaben gefunden."}
+
     async def execute_list_events(self, user_id: int) -> Dict:
         """Liste alle Events des Users"""
         try:

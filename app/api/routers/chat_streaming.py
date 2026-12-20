@@ -28,6 +28,7 @@ from api.models.base_models import User
 from api.models.mood_state import MoodHistoryEntry
 from liara_engine.actions.action_executor import ActionExecutor
 from liara_engine.actions.intent_detector import get_intent_detector
+from liara_engine.actions.task_intent import task_intent
 from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer
 from liara_engine.memory.mood_system import MoodSystem
 from services.config_service import get_config_service
@@ -156,6 +157,8 @@ async def stream_chat(
     if needs_action_check:
         intent_detector = get_intent_detector()
         action_intent = intent_detector.detect(request.message)
+    else:
+        action_intent = task_intent(request.message)
 
     if action_intent:
         executor = ActionExecutor(db)
@@ -176,7 +179,7 @@ async def stream_chat(
                 action_result = await executor.execute_create_note(details)
         elif action_intent.startswith('list_'):
             if action_intent == 'list_tasks':
-                action_result = await executor.execute_list_tasks(current_user.id)
+                action_result = await executor.execute_list_tasks(current_user.id, request.message)
             elif action_intent == 'list_events':
                 action_result = await executor.execute_list_events(current_user.id)
             elif action_intent == 'list_notes':

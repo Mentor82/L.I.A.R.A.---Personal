@@ -1,4 +1,5 @@
 """Cluster CHAT contract tests, with real envelopes and a fake transport."""
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -42,6 +43,48 @@ class Transport:
 
 def provider_with(events):
     return LinepChatProvider("unused", 9000), Transport(events)
+
+
+@pytest.mark.asyncio
+async def test_trunk_health_shares_probe_and_retries_after_cache_expiry():
+    provider = LinepChatProvider("unused", 9000, control_port=9001, key_file="unused")
+    with patch("services.linep_provider.time") as clock, patch.object(
+        provider, "_query_capabilities_sync", side_effect=OSError("offline")
+    ) as probe:
+        clock.monotonic.return_value = 100
+        assert await asyncio.gather(*(provider.health() for _ in range(12))) == [False] * 12
+        assert probe.call_count == 1
+        clock.monotonic.return_value = 114
+        assert not await provider.health()
+        assert probe.call_count == 1
+        clock.monotonic.return_value = 115
+        probe.side_effect = None
+        probe.return_value = object()
+        assert await asyncio.gather(*(provider.health() for _ in range(12))) == [True] * 12
+        assert await provider.health()
+        assert probe.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_trunk_health_survives_cancelled_caller():
+    provider = LinepChatProvider("unused", 9000, control_port=9001, key_file="unused")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_probe(_func):
+        started.set()
+        await release.wait()
+        return object()
+
+    with patch("services.linep_provider.asyncio.to_thread", side_effect=delayed_probe) as probe:
+        first = asyncio.create_task(provider.health())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        assert await provider.health()
+        assert probe.await_count == 1
 
 
 def test_structured_message_and_wire_contract():

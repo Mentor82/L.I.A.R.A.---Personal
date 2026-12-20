@@ -102,3 +102,24 @@ def calculate_usage_stats(
         "out": tokens_out,
         "total": tokens_total
     }
+
+
+def web_search_events(web_search_intent, web_search_type, web_search_data, web_search_risk_score):
+    """Emit the search intent followed by sources or non-web results."""
+    if web_search_intent:
+        yield f"data: {json.dumps({'type': 'web_search', 'intent': web_search_intent, 'search_type': web_search_type})}\n\n"
+        if web_search_type == 'web' and web_search_data:
+            web_source_items = [
+                {
+                    "id": f"source-{i}",
+                    "title": s.get("title", ""),
+                    "url": s.get("url", ""),
+                    "domain": s.get("domain", ""),
+                    "published_at": s.get("published_at"),
+                    "dated": s.get("dated", False)
+                }
+                for i, s in enumerate(web_search_data.get("sources", []))
+            ]
+            yield f"data: {json.dumps({'type': 'web_sources', 'items': web_source_items})}\n\n"
+        elif web_search_data:
+            yield f"data: {json.dumps({'type': 'web_results', 'results': web_search_data, 'search_type': web_search_type, 'risk_score': web_search_risk_score or 0})}\n\n"

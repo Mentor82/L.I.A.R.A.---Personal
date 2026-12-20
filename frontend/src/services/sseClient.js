@@ -14,7 +14,7 @@
  * - Single-flight refresh deduplication to prevent 401 storms
  */
 
-import { refreshAccessToken } from './api.js';
+import { sessionFetch } from './sessionFetch.js';
 
 /**
  * Async generator that reads raw chunks from an SSE response reader
@@ -128,36 +128,12 @@ export async function* parseSSEStream(reader, options = {}) {
 export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
   const { signal, onEvent, onActivity } = options;
 
-  let token = localStorage.getItem('liara_token');
-  let response = await fetch(endpoint, {
+  const response = await sessionFetch(endpoint, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-    },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(bodyPayload),
     signal
   });
-
-  // Handle 401 Unauthorized before stream begins: try single refresh & retry
-  if (response.status === 401 && !endpoint.includes('/auth/')) {
-    console.warn('[SSE] Token expired before stream start, attempting refresh...');
-    const refreshed = await refreshAccessToken();
-    if (refreshed) {
-      token = localStorage.getItem('liara_token');
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify(bodyPayload),
-        signal
-      });
-    } else {
-      throw new Error('Authentication required');
-    }
-  }
 
   if (!response.ok) {
     let errorDetail = `HTTP ${response.status} ${response.statusText}`;

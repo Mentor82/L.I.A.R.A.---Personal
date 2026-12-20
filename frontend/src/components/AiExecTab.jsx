@@ -1,3 +1,4 @@
+import { sessionFetch } from '../services/sessionFetch.js';
 import { useState, useRef, useEffect } from 'react';
 
 // AI-friendly terminal tab: plain JSON request/response instead of an
@@ -17,55 +18,14 @@ function AiExecTab({ sshTarget = null }) {
   const pollTimers = useRef({});
   const scrollRef = useRef(null);
 
-  const authHeaders = () => ({
-    'Authorization': `Bearer ${localStorage.getItem('liara_token')}`,
-    'Content-Type': 'application/json'
+  const authFetch = (url, options) => sessionFetch(url, {
+    ...options, headers: { 'Content-Type': 'application/json' }
   });
 
-  // Mirrors services/api.js's refresh handling, which this tab's plain
-  // fetch() calls don't go through - without this, the access token (60min
-  // TTL, see core/security.py) just dies mid-session with a raw 401 and no
-  // recovery, since it's never extended by use, only by an explicit refresh.
-  const refreshAccessToken = async () => {
-    const refreshToken = localStorage.getItem('liara_refresh_token');
-    if (!refreshToken) return false;
-
-    try {
-      const res = await fetch('/api/auth/refresh', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken })
-      });
-      if (!res.ok) return false;
-
-      const data = await res.json();
-      localStorage.setItem('liara_token', data.access_token);
-      if (data.refresh_token) {
-        localStorage.setItem('liara_refresh_token', data.refresh_token);
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  // fetch() wrapper: on 401, refresh once and retry with the new token
-  // before giving up. authHeaders() is re-evaluated on retry so it picks up
-  // the freshly stored token.
-  const authFetch = async (url, options = {}) => {
-    let res = await fetch(url, { ...options, headers: authHeaders() });
-    if (res.status === 401) {
-      const refreshed = await refreshAccessToken();
-      if (refreshed) {
-        res = await fetch(url, { ...options, headers: authHeaders() });
-      }
-    }
-    return res;
-  };
-
   useEffect(() => {
+    const timers = pollTimers.current;
     return () => {
-      Object.values(pollTimers.current).forEach(clearTimeout);
+      Object.values(timers).forEach(clearTimeout);
     };
   }, []);
 

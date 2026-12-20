@@ -1,3 +1,4 @@
+import { sessionFetch } from '../services/sessionFetch.js';
 import { useState, useEffect } from 'react';
 import './SystemConfig.css';
 
@@ -46,11 +47,7 @@ function SystemConfig() {
 
   const fetchConfig = async () => {
     try {
-      const response = await fetch('/api/admin/config', {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
-        }
-      });
+      const response = await sessionFetch('/api/admin/config');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       
@@ -97,11 +94,7 @@ function SystemConfig() {
 
   const fetchModels = async () => {
     try {
-      const response = await fetch('/api/chat/models', {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
-        }
-      });
+      const response = await sessionFetch('/api/chat/models');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       setModels(data.models || []);
@@ -138,11 +131,10 @@ function SystemConfig() {
         ollama_pull_on_start: config.ollama.pullOnStart,
       };
       
-      const response = await fetch('/api/admin/config', {
+      const response = await sessionFetch('/api/admin/config', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
         },
         body: JSON.stringify(payload)
       });

@@ -3,23 +3,17 @@ Ollama Management API Router
 Model download, deletion, and management operations
 """
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends, Response
 from pydantic import BaseModel
-from typing import Optional, Dict, List
 import subprocess
-import requests
-import asyncio
 import time
-from datetime import datetime
+import requests
+from services import model_download
 
 from core.dependencies import require_admin
 from api.models.base_models import User
 
 router = APIRouter(prefix="/ollama", tags=["Ollama Management"])
-
-# Track ongoing pull operations
-pull_status: Dict[str, Dict] = {}
-
 
 class ModelPullRequest(BaseModel):
     """Request to pull a new model"""
@@ -40,6 +34,13 @@ async def get_available_models():
     """
     # Curated list of popular Ollama models
     available_models = [
+        {
+            "name": "smollm2:135m",
+            "size": "271 MB",
+            "description": "Compact language model for simple tasks",
+            "category": "general",
+            "recommended": False
+        },
         {
             "name": "llama3.2:1b",
             "size": "1.3 GB",
@@ -113,143 +114,87 @@ async def get_available_models():
 
 
 @router.post("/pull")
-async def pull_model(
-    request: ModelPullRequest,
-    background_tasks: BackgroundTasks,
-    current_user: User = Depends(require_admin),
-):
-    """
-    Start pulling (downloading) a model from Ollama library
-
-    This is a background operation - use /ollama/pull/status/{model_name} to check progress
-
-    Admin-only (issue #16): downloads real disk/network resources.
-    """
-    model_name = request.model_name
-    
-    if model_name in pull_status and pull_status[model_name].get("status") == "in_progress":
-        raise HTTPException(status_code=409, detail="Model is already being downloaded")
-    
-    # Initialize status
-    pull_status[model_name] = {
-        "status": "in_progress",
-        "progress": 0,
-        "message": "Starting download...",
-        "started_at": datetime.utcnow().isoformat()
-    }
-    
-    # Start pull in background
-    background_tasks.add_task(execute_pull, model_name)
-    
-    return {
-        "message": f"Started pulling {model_name}",
-        "status": "in_progress",
-        "check_status_at": f"/ollama/pull/status/{model_name}"
-    }
-
-
-async def execute_pull(model_name: str):
-    """Execute the actual model pull operation"""
+def pull_model(request: ModelPullRequest, background_tasks: BackgroundTasks,
+               current_user: User = Depends(require_admin)):
+    name = request.model_name.strip()
+    if not name or len(name) > 255:
+        raise HTTPException(422, "Ungültiger Modellname.")
     try:
-        # Use ollama pull command
-        process = subprocess.Popen(
-            ['ollama', 'pull', model_name],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1
-        )
-        
-        # Monitor output for progress
-        for line in process.stdout:
-            line = line.strip()
-            pull_status[model_name]["message"] = line
-            
-            # Try to extract percentage if present
-            if "%" in line:
-                try:
-                    percent_str = line.split("%")[0].split()[-1]
-                    pull_status[model_name]["progress"] = int(float(percent_str))
-                except:
-                    pass
-        
-        process.wait()
-        
-        if process.returncode == 0:
-            pull_status[model_name] = {
-                "status": "completed",
-                "progress": 100,
-                "message": f"Successfully pulled {model_name}",
-                "completed_at": datetime.utcnow().isoformat()
-            }
-        else:
-            pull_status[model_name] = {
-                "status": "failed",
-                "progress": 0,
-                "message": "Download failed",
-                "error": "Process exited with error"
-            }
-            
-    except Exception as e:
-        pull_status[model_name] = {
-            "status": "failed",
-            "progress": 0,
-            "message": str(e),
-            "error": str(e)
-        }
+        data = model_download.start(name)
+    except Exception as exc:
+        raise HTTPException(503, "Downloadstatus nicht verfügbar.") from exc
+    if not data:
+        raise HTTPException(409, "Model is already being downloaded")
+    background_tasks.add_task(model_download.execute_pull, name, data)
+    return {"message": f"Started pulling {name}", "status": "in_progress",
+            "job_id": data["job_id"], "check_status_at": f"/ollama/pull/status/{name}"}
 
 
-@router.get("/pull/status/{model_name}")
-async def get_pull_status(model_name: str, current_user: User = Depends(require_admin)):
-    """
-    Get the current status of a model pull operation
-
-    Returns:
-        - status: "in_progress", "completed", or "failed"
-        - progress: 0-100
-        - message: Current status message
-
-    Admin-only (issue #16): status of an admin-only pull operation.
-    """
-    if model_name not in pull_status:
-        raise HTTPException(status_code=404, detail="No pull operation found for this model")
-    
-    return pull_status[model_name]
-
-
-@router.delete("/model/{model_name}")
-async def delete_model(model_name: str, current_user: User = Depends(require_admin)):
-    """
-    Delete a downloaded model
-
-    This frees up disk space
-
-    Admin-only (issue #16): permanently deletes an installed model.
-    """
+@router.get("/pull/status/{model_name:path}")
+def get_pull_status(model_name: str, response: Response, current_user: User = Depends(require_admin)):
+    response.headers["Cache-Control"] = "no-store"
     try:
-        result = subprocess.run(
-            ['ollama', 'rm', model_name],
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-        
-        if result.returncode == 0:
-            return {
-                "success": True,
-                "message": f"Successfully deleted {model_name}",
-                "model": model_name
-            }
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Failed to delete model: {result.stderr}"
-            )
-            
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=504, detail="Delete operation timed out")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        data = model_download.get_status(model_name)
+    except Exception as exc:
+        raise HTTPException(503, "Downloadstatus nicht verfügbar.") from exc
+    if not data:
+        raise HTTPException(404, "Kein Downloadstatus für dieses Modell vorhanden.")
+    return data
+
+
+@router.delete("/pull/{model_name:path}", status_code=202)
+def cancel_pull(model_name: str, job_id: str, response: Response,
+                current_user: User = Depends(require_admin)):
+    try:
+        accepted = model_download.request_cancel(model_name, job_id)
+    except Exception as exc:
+        raise HTTPException(503, "Downloadstatus nicht verfügbar.") from exc
+    if not accepted:
+        raise HTTPException(409, "Dieser Download kann nicht mehr abgebrochen werden.")
+    # Return the worker acknowledgement in this round trip when available.
+    # A slow worker still gets the original 202 + polling behaviour.
+    for delay in (0.005, 0.01, 0.02, 0.04):
+        time.sleep(delay)
+        try:
+            job = model_download.get_status(model_name)
+        except Exception:
+            break
+        if not job or job["job_id"] != job_id:
+            break
+        if job["status"] == "cancelled":
+            response.status_code = 200
+            return {**job, "cancel_requested": True}
+    return {"cancel_requested": True}
+
+
+@router.delete("/model/{model_name:path}")
+def delete_model(model_name: str, current_user: User = Depends(require_admin)):
+    try:
+        job = model_download.claim_delete(model_name)
+    except Exception as exc:
+        raise HTTPException(503, "Modellstatus nicht verfügbar.") from exc
+    if not job:
+        raise HTTPException(409, "Für dieses Modell läuft bereits ein Vorgang.")
+    success = False
+    base = "http://127.0.0.1:11434/api/"
+    try:
+        running = requests.get(base + "ps", timeout=5)
+        running.raise_for_status()
+        if any(model_download.same_model(item["name"], model_name)
+               for item in running.json()["models"]):
+            raise HTTPException(409, "Das Modell ist im Speicher geladen. Bitte später erneut versuchen.")
+        response = requests.delete(base + "delete", json={"model": model_name}, timeout=30)
+        if response.status_code == 404:
+            raise HTTPException(404, "Modell ist nicht installiert.")
+        response.raise_for_status()
+        success = True
+        return {"success": True, "message": "Modell gelöscht.", "model": model_name}
+    except requests.Timeout as exc:
+        raise HTTPException(504, "Zeitüberschreitung. Bitte Bestand prüfen.") from exc
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        raise HTTPException(502, "Ollama konnte das Modell nicht löschen.") from exc
+    finally:
+        model_download.finish_delete(model_name, job, success)
 
 
 @router.get("/library/search")

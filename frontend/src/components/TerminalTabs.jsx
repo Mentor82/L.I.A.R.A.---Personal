@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from 'react';
+import { refreshAccessToken } from '../services/sessionFetch.js';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -11,29 +12,6 @@ import './TerminalTabs.css';
 // token after the fact (see services/api.js's 401-retry pattern), so this
 // gets the freshest token available *before* connecting instead. Falls back
 // to whatever's already in localStorage if refresh isn't possible/fails.
-async function refreshAccessToken() {
-  const refreshToken = localStorage.getItem('liara_refresh_token');
-  if (!refreshToken) return false;
-
-  try {
-    const res = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refreshToken })
-    });
-    if (!res.ok) return false;
-
-    const data = await res.json();
-    localStorage.setItem('liara_token', data.access_token);
-    if (data.refresh_token) {
-      localStorage.setItem('liara_refresh_token', data.refresh_token);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function TerminalTabs() {
   const [tabs, setTabs] = useState([]);
   const [activeTabId, setActiveTabId] = useState(null);
@@ -120,14 +98,14 @@ function TerminalTabs() {
   };
 
   // Update tab status
-  const updateTabStatus = (tabId, status) => {
+  const updateTabStatus = useCallback((tabId, status) => {
     setTabs(prev => prev.map(tab => 
       tab.id === tabId ? { ...tab, status } : tab
     ));
-  };
+  }, []);
 
   // Connect tab
-  const connectTab = async (tabId) => {
+  const connectTab = useCallback(async (tabId) => {
     const tab = tabs.find(t => t.id === tabId);
     if (!tab || tab.status === 'connected' || tab.status === 'connecting') return;
 
@@ -238,7 +216,7 @@ function TerminalTabs() {
       console.error('Connection error:', err);
       updateTabStatus(tabId, 'disconnected');
     }
-  };
+  }, [tabs, updateTabStatus]);
 
   // Disconnect tab
   const disconnectTab = (tabId) => {
@@ -332,7 +310,7 @@ function TerminalTabs() {
     return () => {
       // Don't dispose here - only on tab close
     };
-  }, [activeTabId, tabs]);
+  }, [activeTabId, tabs, connectTab]);
 
   // Handle window resize
   useEffect(() => {

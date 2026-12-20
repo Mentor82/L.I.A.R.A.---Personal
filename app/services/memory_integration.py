@@ -13,149 +13,19 @@ from sqlalchemy import text, bindparam
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
 import logging
-import re
-from collections import Counter
 
+from services.memory_concepts import GENERIC_LOW_SIGNAL_CONCEPTS, extract_concepts
+
+from services.memory_lifecycle import (
+    supersede_message,
+    invalidate_message,
+    migrate_legacy_messages,
+)
 from services.embedding_service import get_embedding_service, analyze_content, EmbeddingError
 from services.neo4j_service import get_neo4j_service
 from services.redis_service import get_redis_service
 
 logger = logging.getLogger(__name__)
-
-
-# Nouns that are grammatically real concepts (spaCy correctly tags them
-# NOUN/PROPN) but carry almost no topic-specific signal - they show up in
-# nearly every conversation regardless of subject ("im Jahr...", "diese
-# Sache...", "im Moment..."), so their embeddings sit in a generically
-# "temporal/generic" region of embedding space that scores misleadingly
-# high cosine similarity against almost any other short phrase. Observed
-# live: the concept "jahr" (from an old, unrelated space-travel message)
-# came back at 0.68 similarity for a completely unrelated "guten Morgen,
-# Tagesüberblick" message and got injected into the model's context as if
-# it were a relevant memory. Excluded at BOTH extraction (stop creating new
-# noise going forward) and retrieval (existing Concept nodes already in the
-# graph stay unmatched too) rather than deleting the existing nodes - they
-# might still be harmless for other, non-injection purposes (mention
-# counts, graph stats).
-GENERIC_LOW_SIGNAL_CONCEPTS = {
-    'jahr', 'jahre', 'jahren', 'monat', 'monate', 'monaten', 'woche', 'wochen',
-    'tag', 'tage', 'tagen', 'zeit', 'zeiten', 'moment', 'momente', 'mal',
-    'sache', 'sachen', 'ding', 'dinge', 'teil', 'teile', 'seite', 'seiten',
-    'punkt', 'punkte', 'frage', 'fragen', 'antwort', 'antworten', 'art',
-    'weise', 'mensch', 'menschen', 'leben', 'welt', 'weg', 'wege',
-}
-
-
-# ============================================================================
-# CONCEPT EXTRACTION
-# ============================================================================
-
-# Lazy-loaded singleton: spaCy's German model takes a noticeable moment to
-# load (~1-2s), so it's loaded once per process, not per call. `parser`/`ner`
-# are disabled since concept extraction only needs POS tags + lemmas, not
-# dependency trees or named-entity spans - skipping them roughly halves
-# per-message processing time.
-_nlp_de = None
-_nlp_de_unavailable = False
-
-
-def _get_spacy_nlp():
-    global _nlp_de, _nlp_de_unavailable
-    if _nlp_de is not None or _nlp_de_unavailable:
-        return _nlp_de
-    try:
-        import spacy
-        _nlp_de = spacy.load("de_core_news_sm", disable=["parser", "ner"])
-        logger.info("Loaded spaCy de_core_news_sm for concept extraction")
-    except Exception as e:
-        # Missing model/package shouldn't break chat - degrade to the naive
-        # extractor below instead of raising on every single message.
-        logger.warning(f"spaCy German model unavailable, falling back to naive concept extraction: {e}")
-        _nlp_de_unavailable = True
-    return _nlp_de
-
-
-def extract_concepts(text: str, min_length: int = 4) -> List[str]:
-    """
-    Extrahiert Konzepte aus Text - echte Substantive/Eigennamen via
-    Wortart-Erkennung (spaCy), nicht nur "Wort ist lang genug und kein
-    Stoppwort". Die alte längen+Stoppwort-Heuristik hatte kein Konzept von
-    Grammatik: 2.-Person-Pronomen, Begrüßungen, Adverbien und konjugierte
-    Verbformen landeten genauso als "Concept" im Graph wie echte Substantive,
-    weil eine Stoppwortliste jede einzelne Flexionsform separat auflisten
-    müsste, um das zu verhindern.
-
-    Args:
-        text: Input-Text
-        min_length: Minimale Wortlänge (nach Lemmatisierung)
-
-    Returns:
-        Liste von Konzepten (lemmatisiert, häufigste zuerst)
-    """
-    nlp = _get_spacy_nlp()
-    if nlp is None:
-        return _extract_concepts_naive(text, min_length)
-
-    doc = nlp(text)
-    concepts = [
-        token.lemma_.lower() for token in doc
-        if token.pos_ in ("NOUN", "PROPN")
-        and token.is_alpha
-        and len(token.lemma_) >= min_length
-        and token.lemma_.lower() not in GENERIC_LOW_SIGNAL_CONCEPTS
-    ]
-
-    concept_freq = Counter(concepts)
-    unique_concepts = list(dict.fromkeys(
-        [word for word, _ in concept_freq.most_common()]
-    ))
-
-    logger.debug(f"Extracted {len(unique_concepts)} concepts from text (spaCy)")
-    return unique_concepts
-
-
-def _extract_concepts_naive(text: str, min_length: int = 4) -> List[str]:
-    """
-    Fallback used only when the spaCy German model isn't installed:
-    length + a small stopword list, no actual grammar awareness. Kept
-    around so a missing model degrades chat quality slightly instead of
-    breaking message storage outright.
-    """
-    stopwords = {
-        # Deutsch
-        'aber', 'als', 'auch', 'bei', 'bin', 'bis', 'das', 'dass', 'dem', 'den',
-        'der', 'des', 'die', 'dies', 'diese', 'diesem', 'diesen', 'dieser', 'dieses',
-        'doch', 'ein', 'eine', 'einem', 'einen', 'einer', 'eines', 'für', 'hab', 'habe',
-        'haben', 'hat', 'hier', 'ich', 'ihr', 'ihre', 'ihrem', 'ihren', 'ihrer', 'ihres',
-        'im', 'in', 'ist', 'kann', 'mein', 'meine', 'meinem', 'meinen', 'meiner', 'meines',
-        'mit', 'nicht', 'oder', 'sein', 'seine', 'seinem', 'seinen', 'seiner', 'seines',
-        'sich', 'sie', 'sind', 'über', 'und', 'vom', 'von', 'vor', 'war', 'was', 'werden',
-        'wie', 'wird', 'wurde', 'wurden', 'zum', 'zur',
-        # Englisch
-        'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'but', 'by', 'for', 'from',
-        'had', 'has', 'have', 'he', 'her', 'here', 'his', 'how', 'i', 'if', 'in', 'is',
-        'it', 'its', 'me', 'my', 'of', 'on', 'or', 'our', 'she', 'that', 'the', 'their',
-        'them', 'there', 'these', 'they', 'this', 'to', 'was', 'we', 'what', 'when',
-        'where', 'which', 'who', 'will', 'with', 'you', 'your'
-    }
-
-    text_clean = re.sub(r'[^\w\s]', ' ', text.lower())
-    words = text_clean.split()
-
-    concepts = [
-        word for word in words
-        if len(word) >= min_length
-        and word not in stopwords
-        and word not in GENERIC_LOW_SIGNAL_CONCEPTS
-    ]
-
-    concept_freq = Counter(concepts)
-    unique_concepts = list(dict.fromkeys(
-        [word for word, _ in concept_freq.most_common()]
-    ))
-
-    logger.debug(f"Extracted {len(unique_concepts)} concepts from text (naive fallback)")
-    return unique_concepts
 
 
 def store_in_4d_memory(
@@ -271,7 +141,7 @@ def store_in_4d_memory(
         # item 4): previously each had its own commit, so a failure between
         # them (e.g. the temporal_index insert) left the semantic_metadata
         # row permanently committed with no matching temporal_index row -
-        # the outer except's db.rollback() below is a no-op for work
+        # the outer except's db.rollback() is a no-op for work
         # that's already committed. Either both land together or neither
         # does.
         db.commit()
@@ -615,7 +485,7 @@ def store_message_with_concepts(
         # source_type/confidence/valid_from/valid_until (bi-temporal, Zep-
         # pattern): a superseded memory is never deleted, only invalidated
         # (valid_until set) with a SUPERSEDES edge to whatever replaced it -
-        # see invalidate_message()/supersede_message() below. valid_until
+        # see invalidate_message()/supersede_message(). valid_until
         # starts null (still valid); confidence starts at the source's trust
         # level and can be adjusted later (contradiction penalty, explicit
         # correction) without changing what's on record about where the
@@ -724,7 +594,7 @@ def get_relevant_context(
         query_text: Query-Text (neue Message)
         limit: Max Anzahl Ergebnisse
         min_similarity: Min Cosine-Similarity - raised from 0.6 to 0.78
-            (see GENERIC_LOW_SIGNAL_CONCEPTS above for why 0.6 let noise
+            (see GENERIC_LOW_SIGNAL_CONCEPTS for why 0.6 let noise
             through). Still advisory, not a hard guarantee against every
             spurious match, just a much tighter bar.
 
@@ -802,7 +672,7 @@ def get_relevant_context(
     for concept_item in top_concepts:
         with neo4j.driver.session() as session:
             # valid_until IS NOT NULL means a SUPERSEDES edge invalidated this
-            # message (see supersede_message() below) - it stays in the graph
+            # message (see supersede_message()) - it stays in the graph
             # for the audit trail (bi-temporal, Zep-pattern) but must not be
             # surfaced as current context anymore. Old Message nodes from
             # before the epistemic-state migration have valid_until = NULL
@@ -840,205 +710,6 @@ def get_relevant_context(
     
     logger.info(f"Found {len(context_items)} relevant concepts for context injection")
     return context_items
-
-
-def supersede_message(
-    user_id: int,
-    old_message_id: int,
-    new_message_id: int,
-    reason: str = ""
-) -> bool:
-    """
-    Invalidiert eine bestehende Erinnerung zugunsten einer neueren, besser
-    belegten - bi-temporal (Zep-Pattern): der alte Message-Knoten bleibt
-    erhalten (Audit-Trail), wird aber nicht mehr als aktueller Stand
-    zurückgegeben (get_relevant_context() filtert per valid_until IS NULL).
-
-    Für den Fall, dass die neue, bessere Erinnerung selbst als Message-Knoten
-    existiert (z.B. eine neue, korrekte Assistant-Antwort im selben Thema).
-    Trigger a (tool_executor.py, automatischer Tool-Widerspruch) hat dagegen
-    keinen neuen Message-Knoten zur Hand - dort ist der Tool-Call selbst der
-    Beleg, ohne eigenen Message-Eintrag - und ruft daher stattdessen
-    invalidate_message(..., hard=True) auf (siehe dort).
-
-    Legt eine (new)-[:SUPERSEDES]->(old) Kante an (Relation-Name aus
-    memory_verification.MemoryRelation, deckungsgleich mit ADR-007's
-    EvolutionRelation.SUPERSEDES im Schwester-Repo).
-    """
-    from services.memory_verification import EpistemicState, MemoryRelation
-
-    neo4j = get_neo4j_service()
-    with neo4j.driver.session() as session:
-        result = session.run(f"""
-            MATCH (old:Message {{user_id: $user_id, message_id: $old_message_id}})
-            MATCH (new:Message {{user_id: $user_id, message_id: $new_message_id}})
-            SET old.valid_until = datetime(),
-                old.superseded_by = $new_message_id,
-                old.epistemic_state = $superseded_state
-            MERGE (new)-[r:{MemoryRelation.SUPERSEDES.value}]->(old)
-            ON CREATE SET r.reason = $reason, r.created_at = datetime()
-            RETURN old.message_id as invalidated
-        """,
-            user_id=user_id,
-            old_message_id=old_message_id,
-            new_message_id=new_message_id,
-            superseded_state=EpistemicState.SUPERSEDED.value,
-            reason=reason
-        )
-        invalidated = result.single()
-
-    if invalidated:
-        logger.info(
-            f"Message {old_message_id} superseded by {new_message_id} "
-            f"for user {user_id} ({reason or 'no reason given'})"
-        )
-        return True
-    logger.warning(
-        f"supersede_message: old={old_message_id} or new={new_message_id} "
-        f"not found for user {user_id}"
-    )
-    return False
-
-
-def invalidate_message(
-    user_id: int,
-    message_id: int,
-    reason: str = "",
-    contradicting_message_id: Optional[int] = None,
-    hard: bool = False
-) -> bool:
-    """
-    Markiert eine Erinnerung als widerlegt (CONTRADICTED), ohne dass es
-    zwingend einen Ersatz-Message-Knoten gibt (anders als supersede_message).
-    Für Trigger b (Nutzer-Widerspruch ohne nachprüfbaren Tool-Call - reine,
-    weiche Konfidenz-Abwertung statt hartem Invalidieren) UND für den Fall,
-    dass eine Nachprüfung stattfand, aber kein neuer Message-Knoten das
-    Ergebnis trägt (z.B. eine Tool-Antwort, die nicht selbst gespeichert
-    wird). Setzt confidence standardmäßig per UNVERIFIED_CONTRADICTION_PENALTY
-    nur herab statt sie auf 0 zu setzen - BeliefMem-Gedanke: Unsicherheit
-    halten, nicht hart auf falsch springen, solange keine echte Verifikation
-    vorliegt.
-
-    hard=True (Trigger c, bewusstes correct_memory-Kommando): der Nutzer hat
-    die alte Erinnerung nicht nur heuristisch angezweifelt, sondern explizit
-    und eindeutig als falsch benannt - Konfidenz wird direkt auf einen
-    Rest-Wert nahe 0 gesetzt statt nur graduell abgewertet.
-
-    Wenn eine contradicting_message_id vorliegt (z.B. Trigger c, explizite
-    Korrektur mit Beleg), wird zusätzlich eine CONTRADICTS-Kante angelegt.
-    """
-    from services.memory_verification import (
-        EpistemicState, MemoryRelation, UNVERIFIED_CONTRADICTION_PENALTY
-    )
-
-    neo4j = get_neo4j_service()
-    with neo4j.driver.session() as session:
-        if hard:
-            result = session.run("""
-                MATCH (m:Message {user_id: $user_id, message_id: $message_id})
-                SET m.epistemic_state = $contradicted_state,
-                    m.confidence = 0.05
-                RETURN m.message_id as flagged
-            """,
-                user_id=user_id,
-                message_id=message_id,
-                contradicted_state=EpistemicState.CONTRADICTED.value
-            )
-        else:
-            result = session.run("""
-                MATCH (m:Message {user_id: $user_id, message_id: $message_id})
-                SET m.epistemic_state = $contradicted_state,
-                    m.confidence = CASE
-                        WHEN m.confidence IS NULL THEN 0.3
-                        WHEN m.confidence - $penalty < 0.0 THEN 0.0
-                        ELSE m.confidence - $penalty
-                    END
-                RETURN m.message_id as flagged
-            """,
-                user_id=user_id,
-                message_id=message_id,
-                contradicted_state=EpistemicState.CONTRADICTED.value,
-                penalty=UNVERIFIED_CONTRADICTION_PENALTY
-            )
-        flagged = result.single()
-
-        if flagged and contradicting_message_id is not None:
-            session.run(f"""
-                MATCH (a:Message {{user_id: $user_id, message_id: $contradicting_id}})
-                MATCH (b:Message {{user_id: $user_id, message_id: $message_id}})
-                MERGE (a)-[r:{MemoryRelation.CONTRADICTS.value}]->(b)
-                ON CREATE SET r.reason = $reason, r.created_at = datetime()
-            """,
-                user_id=user_id,
-                contradicting_id=contradicting_message_id,
-                message_id=message_id,
-                reason=reason
-            )
-
-    if flagged:
-        logger.info(
-            f"Message {message_id} flagged CONTRADICTED for user {user_id} "
-            f"({reason or 'no reason given'})"
-        )
-        return True
-    logger.warning(f"invalidate_message: message {message_id} not found for user {user_id}")
-    return False
-
-
-def migrate_legacy_messages(user_id: Optional[int] = None, batch_size: int = 500) -> Dict:
-    """
-    Backfill für Message-Knoten von vor der Epistemic-State-Einführung
-    (2026-09-03): setzt source_type/epistemic_state/confidence/valid_from
-    anhand des vorhandenen role-Felds, valid_until bleibt null (weiterhin
-    gültig). Ohne diesen Lauf würden alte Knoten in get_relevant_context()
-    zwar noch auftauchen (valid_until IS NULL trifft auf sie automatisch zu),
-    aber mit den irreführenden Fallback-Werten aus der Abfrage
-    (confidence=0.5, epistemic_state='INFERENCE') statt ihrer tatsächlichen,
-    aus role ableitbaren Einstufung.
-
-    Idempotent - nur Knoten ohne epistemic_state werden angefasst, ein
-    erneuter Lauf ändert nichts mehr.
-    """
-    from services.memory_verification import classify_source_type, initial_confidence_for, epistemic_state_for
-
-    neo4j = get_neo4j_service()
-    user_filter = "AND m.user_id = $user_id" if user_id is not None else ""
-
-    updated = 0
-    with neo4j.driver.session() as session:
-        while True:
-            result = session.run(f"""
-                MATCH (m:Message)
-                WHERE m.epistemic_state IS NULL {user_filter}
-                RETURN m.user_id as user_id, m.message_id as message_id, m.role as role
-                LIMIT $batch_size
-            """, user_id=user_id, batch_size=batch_size)
-            rows = list(result)
-            if not rows:
-                break
-
-            for row in rows:
-                source_type = classify_source_type(row['role'])
-                session.run("""
-                    MATCH (m:Message {user_id: $user_id, message_id: $message_id})
-                    SET m.source_type = coalesce(m.source_type, $source_type),
-                        m.epistemic_state = $epistemic_state,
-                        m.confidence = coalesce(m.confidence, $confidence),
-                        m.valid_from = coalesce(m.valid_from, m.timestamp, datetime())
-                """,
-                    user_id=row['user_id'],
-                    message_id=row['message_id'],
-                    source_type=source_type,
-                    epistemic_state=epistemic_state_for(source_type).value,
-                    confidence=initial_confidence_for(source_type)
-                )
-                updated += 1
-
-            if len(rows) < batch_size:
-                break
-
-    logger.info(f"migrate_legacy_messages: backfilled {updated} Message nodes")
-    return {"updated": updated}
 
 
 def get_user_memory_stats(user_id: int) -> Dict:

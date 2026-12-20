@@ -4,6 +4,7 @@ import { chatAPI } from '../services/api';
 import WorkspaceChatView from './WorkspaceChatView';
 import WorkspaceAgentHubView from './WorkspaceAgentHubView';
 import './WorkspaceChatPanel.css';
+import './WorkspaceAgentHub.css';
 
 /**
  * Unified Workspace Copilot & Agent Panel.

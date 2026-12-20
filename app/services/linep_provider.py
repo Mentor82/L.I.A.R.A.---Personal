@@ -100,7 +100,8 @@ class LinepChatProvider:
         # control_port + key_file set = cluster trunk mode (lease + SL1)
         self._control_port = control_port
         self._key_file = key_file
-        self._health_checked_at = 0.0
+        self._health_checked_at = float("-inf")
+        self._health_task: asyncio.Task[bool] | None = None
         self._health_ok = False
         # None = not yet queried this process; False = queried and failed
         # (package missing, connection refused, or an old server that
@@ -154,15 +155,26 @@ class LinepChatProvider:
             # trunk health is a real bind + CAPABILITIES, cached briefly.
             if time.monotonic() - self._health_checked_at < 15.0:
                 return self._health_ok
-            try:
-                caps = await asyncio.to_thread(self._query_capabilities_sync)
-                ok = caps is not None
-            except Exception as error:
-                logger.warning("LiNeP trunk health check failed: %s", error)
-                ok = False
-            self._health_ok, self._health_checked_at = ok, time.monotonic()
-            return ok
+            # Share one lease per event loop even if the initiating chat disconnects.
+            loop = asyncio.get_running_loop()
+            task = self._health_task
+            if task is None or task.get_loop() is not loop:
+                task = self._health_task = loop.create_task(self._refresh_trunk_health())
+            return await asyncio.shield(task)
         return await asyncio.to_thread(self._probe_reachable)
+
+    async def _refresh_trunk_health(self) -> bool:
+        try:
+            caps = await asyncio.to_thread(self._query_capabilities_sync)
+            ok = caps is not None
+        except Exception as error:
+            logger.warning("LiNeP trunk health check failed: %s", error)
+            ok = False
+        finally:
+            if self._health_task is asyncio.current_task():
+                self._health_task = None
+        self._health_ok, self._health_checked_at = ok, time.monotonic()
+        return ok
 
     def _probe_reachable(self) -> bool:
         try:
