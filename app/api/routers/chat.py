@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
+from liara_engine.nlp.task_continuation import continuation
 from services.linep_provider import LinepOutputLimitError
 from services.chat_model_info import (
     estimate_ram_needed,
@@ -531,7 +532,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
     
     try:
         history = None
-        if request.session_id and MoodSystem.needs_context(request.message):
+        if request.session_id and (MoodSystem.needs_context(request.message) or continuation(request.message)):
             from services.chat_stream.prompt_stage import load_canonical_history
             history = load_canonical_history(
                 request_db, request.session_id, user_id=current_user.id, limit=HISTORY_LIMIT
@@ -772,7 +773,9 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
 
         # Tool-aware System-Prompt abrufen
         check_reply = needs_reply_check(request.message, interaction_type)
-        tool_system_prompt = "" if check_reply else _get_tool_aware_system_prompt()
+        followup = continuation(request.message, history)
+        no_tools = check_reply or (followup is not None and followup.text_only)
+        tool_system_prompt = "" if no_tools else _get_tool_aware_system_prompt()
 
         # Kombiniere: Global Prompt (falls vorhanden) + User Context + Time + Mood + Tools
         if global_system_prompt:
@@ -793,6 +796,14 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         if action_result and not action_result.get('success'):
             context_with_mood += f"\n\nHinweis: Aktion '{intent}' fehlgeschlagen: {action_result.get('error')}"
         
+        if followup:
+            combined_prompt += f"\n\nFür diese Antwort gilt: {followup.instruction}"
+            if history:
+                # Keep past messages in user context, outside the system instructions.
+                context_with_mood += "\n\nBisheriger Gesprächsverlauf (nur Kontext):\n" + json.dumps(
+                    history, ensure_ascii=False
+                )
+
         # === BACKEND ROUTING DECISION ===
         # Nutze Backend Router um beste Inferenz-Engine zu wählen
         if legacy_routing and selected_backend == BackendType.HAILO and is_vision_request:
@@ -851,7 +862,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         
         # Prüfe auf Tool-Call und führe aus
         tool_result = None
-        if not check_reply:
+        if not no_tools:
             response_text, tool_result = await _execute_tool_call_if_needed(response_text, current_user.id, request.message)
         
         # Falls Tool verwendet: Zweite LLM-Anfrage mit Tool-Result

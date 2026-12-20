@@ -17,6 +17,7 @@ import httpx
 from core.database import SessionLocal
 from core.mirko_logger import get_mirko_logger, should_log_for_user
 from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
+from liara_engine.nlp.task_continuation import continuation
 from services.config_service import get_config_service
 from services.factcheck_splitter import FactCheckBlockExtractor, parse_factcheck_items
 from services.linep_provider import get_linep_provider, linep_enabled, LinepOutputLimitError, LinepUnavailableError
@@ -262,6 +263,10 @@ async def stream_ollama_response(
             vision_context=vision_context,
         )
 
+        followup = continuation(message, conversation_history)
+        if followup:
+            system_prompt += f"\n\nFür diese Antwort gilt: {followup.instruction}"
+
         context_res = await prepare_context(
             system_prompt, conversation_history, message, vision_context, session_id, model, memory_context
         )
@@ -272,7 +277,8 @@ async def stream_ollama_response(
         # Hold only standalone teasing until its short answer can be checked.
         # The browser and the database must receive the same final text.
         check_reply = not (images or action_result or web_search_data) and needs_reply_check(message, interaction_type)
-        ollama_tools = None if check_reply else chat_tools(supports_tools, model, user_id, session_id)
+        no_tools = check_reply or (followup is not None and followup.text_only)
+        ollama_tools = None if no_tools else chat_tools(supports_tools, model, user_id, session_id)
 
         # The real, post-compaction prompt size for this turn - not the same
         # thing as summing every stored message's tokens (what
@@ -598,7 +604,7 @@ async def stream_ollama_response(
             if not completed:
                 yield _answer_error("missing_terminal")
                 return
-            if check_reply and turn_tool_calls:
+            if no_tools and turn_tool_calls:
                 yield _answer_error("empty_response")
                 return
             if turn_tool_calls and iteration < MAX_AGENT_ITERATIONS:
