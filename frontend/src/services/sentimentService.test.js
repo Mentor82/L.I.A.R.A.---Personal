@@ -50,4 +50,5 @@ test('unclear emoji and explicitly unrelated frustration have distinct labels', 
   const unrelated = formatSentiment({ category: 'negative', score: -0.5, signal: 'not_addressed' });
   assert.equal(unrelated.categoryText, interactionLabel('not_addressed'));
   assert.equal(interactionLabel('incident_context'), 'Hinweis auf Datenverlust');
+  assert.equal(interactionLabel('backup_feedback'), 'Rückfrage zum Backup-Vorschlag');
 });

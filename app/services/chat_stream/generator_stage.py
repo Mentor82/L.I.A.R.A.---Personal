@@ -91,9 +91,6 @@ async def stream_ollama_response(
     turn_id=None,
 ) -> AsyncGenerator[str, None]:
     """Streame Ollama-Response via Server-Sent Events."""
-    direct = local_reply(message)
-    if direct:
-        model = "local"
     use_cluster = cluster_configured()
     model = model or ("task:tool" if use_cluster else "llama3.2:3b")
     lock_watchdog_task = None
@@ -137,6 +134,9 @@ async def stream_ollama_response(
             logger.exception("Could not load previous chat turns")
             conversation_history = []
 
+    direct = local_reply(message, history=conversation_history)
+    if direct:
+        model = "local"
     mood_system = mood_cls(user_id, session_id=session_id)
     interaction_type = mood_cls.detect_interaction_type(message, history=conversation_history)
     intensity = MoodSystem.chat_intensity(message, interaction_type)

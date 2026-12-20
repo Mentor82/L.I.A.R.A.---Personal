@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from operator import add, mul, sub
 
 from liara_engine.nlp.sentiment_analyzer import speaker_text, tone_signal
+from liara_engine.nlp.teasing import reaction
 
 
 @dataclass(frozen=True)
@@ -40,7 +41,10 @@ _CALC = re.compile(
 )
 
 
-def local_reply(message: str) -> LocalReply | None:
+def local_reply(message: str, *, history=None) -> LocalReply | None:
+    cue = reaction(message, history)
+    if cue:
+        return LocalReply(cue.interaction, cue.reply) if cue.reply else None
     text = " ".join(message.casefold().split())
     if match := _CALC.fullmatch(text):
         left, op, right = match.groups()

@@ -26,6 +26,7 @@ from services.chat_model_info import (
 )
 from core.gpu_detection import get_gpu_detector
 from liara_engine.actions.local_reply import local_reply
+from liara_engine.nlp.teasing import HISTORY_LIMIT
 from liara_engine.actions.intent_detector import get_intent_detector
 from liara_engine.actions.action_executor import ActionExecutor
 from liara_engine.actions.health_check import check_system_health, HEALTH_CHECK_KEYWORDS
@@ -527,7 +528,13 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         )
     
     try:
-        direct = local_reply(request.message)
+        history = None
+        if request.session_id and MoodSystem.needs_context(request.message):
+            from services.chat_stream.prompt_stage import load_canonical_history
+            history = load_canonical_history(
+                request_db, request.session_id, user_id=current_user.id, limit=HISTORY_LIMIT
+            )
+        direct = local_reply(request.message, history=history)
         detector = get_intent_detector()
         intent = None if direct else detector.detect(request.message)
         if not direct and detector.is_image_request(request.message, intent):
@@ -668,12 +675,6 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         
         # 3. Mood-Detection und Update (per-user, DB-backed)
         mood_system = MoodSystem(current_user.id, session_id=request.session_id)
-        history = None
-        if request.session_id and MoodSystem.needs_context(request.message):
-            from services.chat_stream.prompt_stage import load_canonical_history
-            history = load_canonical_history(
-                request_db, request.session_id, user_id=current_user.id, limit=2
-            )
         interaction_type = MoodSystem.detect_interaction_type(request.message, history=history)
         intensity = MoodSystem.chat_intensity(request.message, interaction_type)
 
@@ -768,7 +769,8 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         from liara_engine.nlp.ollama_client import ask_liara, LIARA_SYSTEM_PROMPT
 
         # Tool-aware System-Prompt abrufen
-        tool_system_prompt = _get_tool_aware_system_prompt()
+        check_reply = needs_reply_check(request.message, interaction_type)
+        tool_system_prompt = "" if check_reply else _get_tool_aware_system_prompt()
 
         # Kombiniere: Global Prompt (falls vorhanden) + User Context + Time + Mood + Tools
         if global_system_prompt:
@@ -846,7 +848,9 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         # === END BACKEND ROUTING ===
         
         # Prüfe auf Tool-Call und führe aus
-        response_text, tool_result = await _execute_tool_call_if_needed(response_text, current_user.id, request.message)
+        tool_result = None
+        if not check_reply:
+            response_text, tool_result = await _execute_tool_call_if_needed(response_text, current_user.id, request.message)
         
         # Falls Tool verwendet: Zweite LLM-Anfrage mit Tool-Result
         if tool_result:
@@ -857,7 +861,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 custom_system_prompt=combined_prompt
             )
         
-        if not request.context and not tool_result and needs_reply_check(request.message, interaction_type):
+        if check_reply:
             response_text = checked_reply(interaction_type, response_text)
         new_mood = finish_mood(response_text)
         # Mirko Debug Logging

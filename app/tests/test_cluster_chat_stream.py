@@ -324,6 +324,7 @@ async def test_context_is_loaded_before_tone_and_scoped_to_owner(stream_environm
     with patch.object(router, "get_config_service", return_value=config), \
          patch.object(stage, "SessionLocal", sessionmaker(engine)), \
          patch.object(stage, "get_linep_provider", return_value=provider), \
+         patch.object(stage, "persist_local_turn", return_value=(77, None)) as local, \
          patch.object(stage, "persist_assistant_turn", return_value=77) as persist, \
          patch("services.chat_stream.request_stage.load_structured_session_state", return_value=None):
         events = decode([line async for line in stream_ollama_response(
@@ -331,8 +332,15 @@ async def test_context_is_loaded_before_tone_and_scoped_to_owner(stream_environm
             memory_enabled=False, session_lock=stream_environment.mock_lock)])
     assert events[0]["mood"] == expected
     assert any(event["type"] == "done" for event in events), events[-1]
-    assert ("geschilderten Datenverlust" in prompts[0]) == (expected == "calm")
     reply = "".join(e["text"] for e in events if e["type"] == "content")
+    if expected == "neutral":
+        assert not prompts
+        assert reply == local.call_args.args[5] == "Wie meinst du das gerade?"
+        persist.assert_not_called()
+        engine.dispose()
+        return
+    assert ("geschilderten Datenverlust" in prompts[0]) == (expected == "calm")
+    local.assert_not_called()
     assert reply == persist.call_args.kwargs["full_response_text"]
     if expected == "calm":
         assert "Datenverlust" in reply and "Antwort" not in reply

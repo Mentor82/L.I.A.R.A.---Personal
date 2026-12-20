@@ -20,6 +20,7 @@ from sqlalchemy import text
 
 from core.database import SessionLocal
 from liara_engine.actions.local_reply import local_reply
+from liara_engine.nlp.teasing import TEASING, bare_reaction, loss_report, reaction
 from api.models.mood_state import UserMoodState, MoodHistoryEntry
 from liara_engine.nlp.sentiment_analyzer import (
     get_sentiment_analyzer, SentimentCategory, speaker_text, tone_signal,
@@ -51,6 +52,7 @@ class InteractionType(str, Enum):
     NEGATIVE_FEEDBACK = "negative_feedback"
     NOT_ADDRESSED = "not_addressed"
     UNCLEAR_EMOJI = "unclear_emoji"
+    BACKUP_FEEDBACK = "backup_feedback"
     INCIDENT_CONTEXT = "incident_context"
     PLAYFUL_REPLY = "playful_reply"
 
@@ -80,6 +82,7 @@ INTERACTION_MOOD_MAP = {
     InteractionType.NOT_ADDRESSED: MoodState.CALM,
     InteractionType.UNCLEAR_EMOJI: MoodState.NEUTRAL,
     InteractionType.INCIDENT_CONTEXT: MoodState.CALM,
+    InteractionType.BACKUP_FEEDBACK: MoodState.CALM,
     InteractionType.PLAYFUL_REPLY: MoodState.PLAYFUL,
 }
 
@@ -109,25 +112,10 @@ _RESPONSE_HINTS = {
     ),
 }
 
-_TEASING = re.compile(r"\b(?:du spinnst|spinnst du|du bist (?:ja )?verrückt)\b")
-_LOSS = re.compile(r"\bdatenverlust\b|\b(?:daten|dateien|notizen|einträge)\b.{0,45}"
-                   r"\b(?:verloren|verschwunden|gelöscht|weg)\b")
-_NO_LOSS = re.compile(r"\b(?:kein(?:en)?|ohne)\s+datenverlust\b|\bkeine\s+(?:daten|dateien|notizen|einträge)\b"
-                      r"|\bnicht\s+(?:verloren|verschwunden|gelöscht|weg)\b"
-                      r"|\b(?:alles|alle daten)\s+(?:wieder\s+)?(?:da|wiederhergestellt)\b")
-_JOKE = re.compile(r"\b(?:witz|witze|scherz|wortspiel|pointe|gewitzelt|gescherzt)\b")
-
-
-_BARE_TEASING = re.compile(
-    r"(?:[😂😄😉🤣\s]+)?(?:du spinnst|spinnst du|du bist (?:ja )?verrückt)[😂😄😉🤣\s!?.…️]*", re.I
-)
-
 
 def needs_reply_check(message, interaction):
     """Only a standalone reaction, never a follow-up request or quoted example."""
-    return interaction in (InteractionType.PLAYFUL_REPLY, InteractionType.INCIDENT_CONTEXT) and bool(
-        _BARE_TEASING.fullmatch(message)
-    )
+    return interaction in (InteractionType.PLAYFUL_REPLY, InteractionType.INCIDENT_CONTEXT) and bare_reaction(message)
 
 
 def checked_reply(interaction, answer):
@@ -144,24 +132,6 @@ def checked_reply(interaction, answer):
     ):
         return "Mein Humor läuft wohl noch in der Betaversion. 😄"
     return answer
-
-
-def _teasing_context(history):
-    """Use only the last exchange. Assistant emojis are not user feedback."""
-    joke = False
-    for entry in reversed((history or [])[-2:]):
-        if entry.get("role") not in {"assistant", "user"}:
-            continue
-        previous = speaker_text((entry.get("content") or "")[:2000]).casefold()
-        if _NO_LOSS.search(previous):
-            break
-        if _LOSS.search(previous):
-            return InteractionType.INCIDENT_CONTEXT
-        if _JOKE.search(previous) and not re.search(r"\b(?:kein|keine|ohne)\s+(?:witz|witze|scherz)\b", previous):
-            joke = True
-        if entry["role"] == "user":
-            break
-    return InteractionType.PLAYFUL_REPLY if joke else InteractionType.NEUTRAL
 
 
 DEFAULT_MOOD = MoodState.NEUTRAL
@@ -437,7 +407,7 @@ class MoodSystem:
 
     @staticmethod
     def needs_context(message: str) -> bool:
-        return bool(_TEASING.search(speaker_text(message).casefold()))
+        return bool(TEASING.search(speaker_text(message).casefold()))
 
     @staticmethod
     def detect_interaction_type(message: str, history=None) -> InteractionType:
@@ -454,9 +424,12 @@ class MoodSystem:
         signal = tone_signal(text)
         if signal:
             return InteractionType(signal)
+        cue = reaction(message, history)
+        if cue:
+            return InteractionType(cue.interaction)
         if local_reply(message):
             return InteractionType.WORK_FOCUSED
-        if _TEASING.search(text) and _LOSS.search(text) and not _NO_LOSS.search(text):
+        if TEASING.search(text) and loss_report(text):
             return InteractionType.INCIDENT_CONTEXT
         category = get_sentiment_analyzer().analyze_sentiment(message)["category"]
         if category in (SentimentCategory.ANXIOUS, SentimentCategory.VERY_NEGATIVE):
@@ -471,8 +444,6 @@ class MoodSystem:
             return InteractionType.TASK_COMPLETED
         if re.search(r"\b(?:meeting|deadline|projekt|code|review|debuggen|deploye?|implementiere?|analysiere?|prüfe?|test durchführen)\b", text):
             return InteractionType.WORK_FOCUSED
-        if _TEASING.search(text):
-            return _teasing_context(history)
         if category in (SentimentCategory.VERY_POSITIVE, SentimentCategory.POSITIVE, SentimentCategory.EXCITED):
             return InteractionType.POSITIVE_FEEDBACK
         if re.search(r"\b(?:hallo|hi|hey|moin|guten morgen|witz|haha|hihi|lol)\b|[;:]-?[)d]|[😉😂😄]", text):

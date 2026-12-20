@@ -220,7 +220,7 @@ def test_draft_signal_also_without_recommendation(message, signal):
     (["Das ist kein Witz."], "neutral"),
     (["Datenverlust", "Wie spät ist es?", "Zwölf Uhr."], "neutral"),
 ])
-def test_ambiguous_teasing_uses_last_exchange_only(previous, expected):
+def test_ambiguous_teasing_respects_topic_boundaries(previous, expected):
     history = [{"role": "assistant" if i % 2 == 0 else "user", "content": value}
                for i, value in enumerate(reversed(previous))][::-1]
     detect = mood.MoodSystem.detect_interaction_type
