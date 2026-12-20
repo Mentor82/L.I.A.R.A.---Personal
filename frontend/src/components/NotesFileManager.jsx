@@ -13,6 +13,9 @@ const NotesFileManager = () => {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showModal, setShowModal] = useState(false);
+  const dialogRef = useRef(null);
+  const [validateForm, setValidateForm] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [modalMode, setModalMode] = useState('create');
   const [formData, setFormData] = useState({
     title: '',
@@ -119,6 +122,21 @@ const NotesFileManager = () => {
     });
   };
 
+  useEffect(() => {
+    if (!showModal) return;
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    dialog.querySelector('input').focus();
+    return () => dialog.close();
+  }, [showModal]);
+
+  const openEditor = () => {
+    setTagInput('');
+    setValidateForm(false);
+    setSaveError('');
+    setShowModal(true);
+  };
+
   const handleCreateNote = () => {
     setModalMode('create');
     setFormData({
@@ -128,9 +146,7 @@ const NotesFileManager = () => {
       subcategory: '',
       tags: []
     });
-    setTagInput('');
-    setErrorMessage('');
-    setShowModal(true);
+    openEditor();
   };
 
   const handleEditNote = (note) => {
@@ -147,9 +163,7 @@ const NotesFileManager = () => {
       subcategory: subcategory,
       tags: note.tags || []
     });
-    setTagInput('');
-    setErrorMessage('');
-    setShowModal(true);
+    openEditor();
   };
 
   const handleAddTag = () => {
@@ -203,22 +217,26 @@ const NotesFileManager = () => {
     }
   };
 
+  const category = [formData.category, formData.subcategory].join('/')
+    .split('/').map(part => part.trim()).filter(Boolean).join('/');
+  const title = formData.title.trim();
+  const validate = () => {
+    if (!title) return 'Bitte gib einen Titel ein.';
+    if (!stripHtml(cleanNoteHtml(formData.content))) return 'Bitte gib einen Inhalt ein.';
+    if (category.length > 100) return 'Die Kategorie darf höchstens 100 Zeichen enthalten.';
+    return '';
+  };
+  const formError = validateForm && validate();
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
-
-    const category = [formData.category, formData.subcategory].join('/')
-      .split('/').map(part => part.trim()).filter(Boolean).join('/');
-    const title = formData.title.trim();
+    setSaveError('');
+    if (validate()) {
+      setValidateForm(true);
+      return;
+    }
     const content = cleanNoteHtml(formData.content);
-    if (!title || !stripHtml(content)) {
-      setErrorMessage('Bitte gib einen Titel und einen Inhalt ein.');
-      return;
-    }
-    if (category.length > 100) {
-      setErrorMessage('Die Kategorie darf höchstens 100 Zeichen enthalten.');
-      return;
-    }
     const noteData = {
       title, content, category: category || null,
       tags: mergeNoteTags(formData.tags, tagInput)
@@ -234,7 +252,7 @@ const NotesFileManager = () => {
       setShowModal(false);
       fetchNotes();
     } catch {
-      setErrorMessage('Die Notiz konnte nicht gespeichert werden.');
+      setSaveError('Die Notiz konnte nicht gespeichert werden.');
     } finally {
       setIsSubmitting(false);
     }
@@ -483,16 +501,25 @@ const NotesFileManager = () => {
       </div>
 
       {showModal && (
-        <div className="modal-overlay" onClick={() => setShowModal(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>{modalMode === 'create' ? 'Neue Notiz' : 'Notiz bearbeiten'}</h3>
-              <button className="modal-close" onClick={() => setShowModal(false)}>
-                ×
-              </button>
-            </div>
-            <form onSubmit={handleSubmit}>
-              {errorMessage && <p role="alert">{errorMessage}</p>}
+        <dialog
+          ref={dialogRef}
+          className="note-editor-dialog"
+          aria-labelledby="note-editor-title"
+          onCancel={event => {
+            event.preventDefault();
+            if (!isSubmitting) setShowModal(false);
+          }}
+          onClick={event => {
+            if (event.target === event.currentTarget && !isSubmitting) setShowModal(false);
+          }}
+        >
+          <div className="modal-header">
+            <h3 id="note-editor-title">{modalMode === 'create' ? 'Neue Notiz' : 'Notiz bearbeiten'}</h3>
+            <button type="button" className="modal-close" aria-label="Schließen"
+              disabled={isSubmitting} onClick={() => setShowModal(false)}>×</button>
+          </div>
+          <form onSubmit={handleSubmit} noValidate>
+            <div className="note-editor-fields">
               <div className="form-group">
                 <label>Titel</label>
                 <input
@@ -505,26 +532,28 @@ const NotesFileManager = () => {
                 />
               </div>
 
-              <div className="form-group">
-                <label>Kategorie</label>
-                <input list="note-categories" value={formData.category}
-                  onChange={e => setFormData({...formData, category: e.target.value})}
-                  placeholder="Keine Kategorie" />
-                <datalist id="note-categories">
-                  {[...new Set(notes.map(note => note.category).filter(Boolean))].map(path => (
-                    <option key={path} value={path} />
-                  ))}
-                </datalist>
-              </div>
+              <div className="note-editor-category">
+                <div className="form-group">
+                  <label>Kategorie</label>
+                  <input list="note-categories" value={formData.category}
+                    onChange={e => setFormData({...formData, category: e.target.value})}
+                    placeholder="Keine Kategorie" />
+                  <datalist id="note-categories">
+                    {[...new Set(notes.map(note => note.category).filter(Boolean))].map(path => (
+                      <option key={path} value={path} />
+                    ))}
+                  </datalist>
+                </div>
 
-              <div className="form-group">
-                <label>Unterkategorie (optional)</label>
-                <input
-                  type="text"
-                  value={formData.subcategory}
-                  onChange={(e) => setFormData({...formData, subcategory: e.target.value})}
-                  placeholder="z.B. 'Meeting' oder 'Ideen'"
-                />
+                <div className="form-group">
+                  <label>Unterkategorie (optional)</label>
+                  <input
+                    type="text"
+                    value={formData.subcategory}
+                    onChange={(e) => setFormData({...formData, subcategory: e.target.value})}
+                    placeholder="z.B. 'Meeting' oder 'Ideen'"
+                  />
+                </div>
               </div>
 
               <div className="form-group">
@@ -559,20 +588,20 @@ const NotesFileManager = () => {
                   placeholder="Notiz-Inhalt eingeben..."
                 />
               </div>
-
-              <div className="modal-actions">
-                <button type="button" className="btn-cancel" onClick={() => setShowModal(false)} disabled={isSubmitting}>
-                  Abbrechen
-                </button>
-                <button type="submit" className="btn-save" disabled={isSubmitting}>
-                  {isSubmitting
-                    ? (modalMode === 'create' ? 'Erstelle...' : 'Speichere...')
-                    : (modalMode === 'create' ? 'Erstellen' : 'Speichern')}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+            </div>
+            <div className="note-editor-actions">
+              {(formError || saveError) && <p role="alert">{formError || saveError}</p>}
+              <button type="button" className="btn-cancel" onClick={() => setShowModal(false)} disabled={isSubmitting}>
+                Abbrechen
+              </button>
+              <button type="submit" className="btn-save" disabled={isSubmitting}>
+                {isSubmitting
+                  ? (modalMode === 'create' ? 'Erstelle...' : 'Speichere...')
+                  : (modalMode === 'create' ? 'Erstellen' : 'Speichern')}
+              </button>
+            </div>
+          </form>
+        </dialog>
       )}
 
       {/* View Note Modal */}
