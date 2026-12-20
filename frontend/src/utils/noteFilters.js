@@ -68,6 +68,9 @@ export const filterNotesByCategory = (notes, { selectedCategory, sortBy, showPin
   const query = searchQuery.trim().toLowerCase();
   if (query) {
     filtered = filtered.filter(note => {
+      if (query.startsWith('#') && query.length > 1) {
+        return note.tags?.some(tag => tag.toLowerCase() === query.slice(1));
+      }
       const titleMatch = (note.title || '').toLowerCase().includes(query);
       const contentMatch = stripHtml(note.content || '').toLowerCase().includes(query);
       const tagMatch = (note.tags || []).some(tag => tag.toLowerCase().includes(query));
@@ -106,8 +109,29 @@ const sortNotes = (notesList, sortBy) => {
 
 export const stripHtml = (html) => {
   if (!html) return '';
-  const temp = document.createElement('div');
-  temp.innerHTML = html;
-  const text = temp.textContent || temp.innerText || '';
+  const temp = document.createElement('template');
+  temp.innerHTML = html.replace(/<(?:br|p|div|li|h[1-6])\b/gi, ' $&');
+  const text = temp.content.textContent || '';
   return text.replace(/\s+/g, ' ').trim();
 };
+
+export function mergeNoteTags(tags, pending) {
+  const values = new Map();
+  for (const raw of [...tags, pending]) {
+    const tag = raw.trim().replace(/^#+/, '').trim();
+    if (tag && !values.has(tag.toLowerCase())) values.set(tag.toLowerCase(), tag);
+  }
+  return [...values.values()];
+}
+
+export async function loadNotes(getPage) {
+  const result = [];
+  while (true) {
+    const page = await getPage({ limit: 500, offset: result.length });
+    if (Array.isArray(page)) return page;
+    if (!page.notes.length) break;
+    result.push(...page.notes);
+    if (!page.total || result.length >= page.total) break;
+  }
+  return result;
+}

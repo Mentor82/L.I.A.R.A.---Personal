@@ -10,6 +10,8 @@ from typing import Dict, Any, Optional, List
 from datetime import datetime
 
 from core.database import SessionLocal
+from api.schemas.note_schemas import note_text
+from api.models.note_filters import has_note_tag
 from api.models.base_models import Note, CalendarEvent, Task
 
 try:
@@ -247,6 +249,8 @@ def _execute_create_note(
     content = (params.get("content") or "").strip()
     if not title:
         return {"error": "Titel der Notiz darf nicht leer sein"}
+    if not note_text(content):
+        return {"error": "Inhalt der Notiz darf nicht leer sein"}
     category = params.get("category")
     tags = params.get("tags") or []
     parent_id = params.get("parent_id")
@@ -306,7 +310,7 @@ def _execute_list_notes(user_id: int, params: Dict[str, Any], session_factory) -
         if category:
             query = query.filter(Note.category == category)
         if tag:
-            query = query.filter(Note.tags.contains([tag]))
+            query = query.filter(has_note_tag(db, tag))
         if search:
             search_term = f"%{search}%"
             query = query.filter((Note.title.ilike(search_term)) | (Note.content.ilike(search_term)))
@@ -316,13 +320,14 @@ def _execute_list_notes(user_id: int, params: Dict[str, Any], session_factory) -
             {
                 "id": n.id,
                 "title": n.title,
-                "content": n.content[:200] + "..." if len(n.content) > 200 else n.content,
+                "content": preview[:200] + "..." if len(preview) > 200 else preview,
                 "category": n.category,
                 "tags": n.tags,
                 "is_pinned": n.is_pinned,
                 "created_at": n.created_at.isoformat() if n.created_at else None
             }
             for n in notes
+            for preview in [note_text(n.content)]
         ]
 
     return {

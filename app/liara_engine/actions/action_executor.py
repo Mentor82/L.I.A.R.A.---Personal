@@ -6,6 +6,10 @@ Führt erkannte Aktionen aus (Calendar, Tasks, Notes)
 from typing import Dict, Optional
 import logging
 from datetime import datetime
+from html import escape
+import re
+from .note_intent import split_metadata
+from api.schemas.note_schemas import note_text
 from .task_intent import task_filters
 from api.models.base_models import Task, CalendarEvent, Note
 from services.memory_integration import store_in_4d_memory
@@ -190,13 +194,17 @@ class ActionExecutor:
         Returns:
             Erfolgs-Info mit Note-ID
         """
+        body = (details.get("content") or "").strip()
+        if details.get("clarification") or not body:
+            return dict(success=False, needs_clarification=True, action="create_note",
+                        message=details.get("clarification") or "Was soll ich festhalten?")
         try:
             note = Note(
-                title=details.get('title', 'Neue Notiz'),
-                content=details.get('content', ''),
-                category=details.get('category'),
-                tags=details.get('tags', []),
-                is_pinned=False,
+                title=details.get("title") or body[:80],
+                content=escape(body, quote=False).replace("\n", "<br>"),
+                category=details.get("category"),
+                tags=details.get("tags", []),
+                is_pinned=details.get("is_pinned", False),
                 is_archived=False,
                 user_id=details.get('user_id', user_id),
                 session_id=details.get('session_id')
@@ -206,7 +214,7 @@ class ActionExecutor:
             self.db.commit()
             self.db.refresh(note)
             
-            logger.info(f"Created note #{note.id}: {note.title}")
+            logger.info("Created note #%s", note.id)
             
             # 🌌 Store in 4D Memory System
             try:
@@ -215,7 +223,7 @@ class ActionExecutor:
                     user_id=note.user_id,
                     content_type='note',
                     content_id=note.id,
-                    content_text=f"{note.title}. {note.content}",
+                    content_text=f"{note.title}. {body}",
                     additional_context={
                         'category': note.category,
                         'tags': note.tags,
@@ -324,36 +332,44 @@ class ActionExecutor:
                 'message': f"❌ Fehler beim Laden der Termine: {str(e)}"
             }
     
-    async def execute_list_notes(self, user_id: int) -> Dict:
-        """Liste alle Notes des Users"""
+    async def execute_list_notes(self, user_id: int, message: str = "") -> Dict:
+        """Show up to ten matching notes in the same order as the notes view."""
         try:
-            notes = self.db.query(Note).filter(
-                Note.user_id == user_id,
-                Note.is_archived == False
-            ).order_by(Note.created_at.desc()).limit(10).all()
-            
-            if not notes:
-                return {
-                    'success': True,
-                    'action': 'list_notes',
-                    'count': 0,
-                    'message': "📝 Keine Notizen gefunden."
-                }
-            
-            lines = ["📝 **Deine Notizen:**\n"]
-            for note in notes:
-                pin_emoji = "📌 " if note.is_pinned else ""
-                preview = note.content[:50] + "..." if len(note.content) > 50 else note.content
-                lines.append(f"{pin_emoji}**{note.title}**")
-                lines.append(f"   {preview}")
-            
-            return {
-                'success': True,
-                'action': 'list_notes',
-                'count': len(notes),
-                'message': '\n'.join(lines)
-            }
-            
+            request, category, tags = split_metadata(message.strip())
+            command, _, term = request.casefold().partition(" nach ")
+            term = term.strip(' "?„“')
+            archived = bool(re.search(r"\barchiv(?:ierte[nr]?)?\b", command))
+            query = self.db.query(Note).filter(Note.user_id == user_id, Note.is_archived == archived)
+            if "angepinnt" in command:
+                query = query.filter(Note.is_pinned.is_(True))
+            if category:
+                query = query.filter((Note.category == category) |
+                                     Note.category.startswith(category + "/", autoescape=True))
+            query = query.order_by(Note.is_pinned.desc(), Note.updated_at.desc(), Note.id.desc())
+            # JSON tag membership differs across SQLite and PostgreSQL.
+            required = {tag.casefold() for tag in tags}
+            filtered = bool(required or term)
+            count = 0 if filtered else query.count()
+            rows = query.yield_per(100) if filtered else query.limit(10)
+            lines = []
+            for note in rows:
+                labels = {tag.casefold() for tag in note.tags or []}
+                if not required.issubset(labels):
+                    continue
+                text = note_text(note.content)
+                if term and term not in " ".join([note.title.casefold(), text.casefold(), *labels]):
+                    continue
+                if filtered:
+                    count += 1
+                if len(lines) < 10:
+                    preview = text[:80] + ("…" if len(text) > 80 else "")
+                    prefix = "📌 " if note.is_pinned else ""
+                    lines.append(f"{prefix}{note.title}" + (f" – {preview}" if text != note.title else ""))
+            heading = "Archivierte Notizen" if archived else "Deine Notizen"
+            if count > len(lines):
+                heading += f" (erste {len(lines)} von {count})"
+            result = "\n".join([heading, *lines]) if lines else "Keine Notizen gefunden."
+            return dict(success=True, action="list_notes", count=count, message="📝 " + result)
         except Exception as e:
             logger.error(f"Failed to list notes: {e}")
             return {

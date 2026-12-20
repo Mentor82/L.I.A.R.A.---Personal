@@ -318,9 +318,9 @@ export const notesAPI = {
   /**
    * Hole alle Notizen mit Filtern
    */
-  async getAll(filters = {}) {
+  async getAll(filters = {}, { signal } = {}) {
     const params = new URLSearchParams(filters);
-    return apiFetch(`/notes/?${params}`);
+    return apiFetch(`/notes/?${params}`, { signal });
   },
 
   /**

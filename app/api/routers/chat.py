@@ -132,24 +132,6 @@ Freundlich, wissbegierig und hilfsbereit – ich wachse mit jedem Gespräch.
 Ich unterstütze dich gerne bei deinen Aufgaben und Fragen!"""
 
 
-def _detect_image_generation_request(message: str) -> bool:
-    """
-    Prüft ob User ein Bild generieren möchte.
-    
-    Keywords: bild, erstell, generier, mal, zeichne, zeig mir
-    """
-    message_lower = message.lower()
-    
-    image_keywords = [
-        "bild", "erstell", "generier", "mal mir", "zeichne", 
-        "zeig mir", "mach mir", "picture", "image", "draw",
-        "paint", "visualisier"
-    ]
-    
-    # Muss mindestens ein Keyword enthalten
-    return any(keyword in message_lower for keyword in image_keywords)
-
-
 async def _execute_tool_call_if_needed(response_text: str, user_id: int) -> tuple[str, Optional[Dict]]:
     """
     Prüft ob Response einen Tool-Call enthält und führt ihn aus.
@@ -535,8 +517,9 @@ async def chat_with_liara(
         )
     
     try:
-        # 0a. Bild-Generierungs-Intent Detection (VOR allem anderen)
-        if _detect_image_generation_request(request.message):
+        detector = get_intent_detector()
+        intent = detector.detect(request.message)
+        if detector.is_image_request(request.message, intent):
             image_service = get_image_generation_service()
             
             if not image_service.is_enabled():
@@ -586,7 +569,7 @@ async def chat_with_liara(
         health_component = None
         
         # Prüfe auf Health Check Keywords
-        if any(keyword in message_lower for keyword in HEALTH_CHECK_KEYWORDS):
+        if not intent and any(keyword in message_lower for keyword in HEALTH_CHECK_KEYWORDS):
             # Prüfe Admin-Rechte
             from api.models.base_models import UserRole
             if current_user.role != UserRole.ADMIN:
@@ -641,9 +624,6 @@ async def chat_with_liara(
                     action_result=health_result
                 )
         
-        # 1. Intent Detection
-        detector = get_intent_detector()
-        intent = detector.detect(request.message)
         action_result = None
         
         # 2. Führe Aktion aus wenn Intent erkannt
@@ -673,7 +653,7 @@ async def chat_with_liara(
                 elif intent == 'list_events':
                     action_result = await executor.execute_list_events(current_user.id)
                 elif intent == 'list_notes':
-                    action_result = await executor.execute_list_notes(current_user.id)
+                    action_result = await executor.execute_list_notes(current_user.id, request.message)
         
         # 3. Mood-Detection und Update (per-user, DB-backed)
         mood_system = MoodSystem(current_user.id)

@@ -1,5 +1,6 @@
-import React, { useMemo, useState, useEffect } from 'react';
-import { buildCategoryTree, filterNotesByCategory, stripHtml } from '../utils/noteFilters';
+import React, { useMemo, useState, useEffect, useRef } from 'react';
+import { cleanNoteHtml } from '../utils/noteHtml';
+import { mergeNoteTags, loadNotes, buildCategoryTree, filterNotesByCategory, stripHtml } from '../utils/noteFilters';
 import { useNavigate } from 'react-router-dom';
 import { notesAPI, moodAPI } from '../services/api';
 import LexicalEditor from './LexicalEditor';
@@ -31,9 +32,13 @@ const NotesFileManager = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [noteToDelete, setNoteToDelete] = useState(null);
 
+  const [errorMessage, setErrorMessage] = useState('');
+  const pendingRequest = useRef(null);
+
   useEffect(() => {
     fetchNotes();
     fetchMood();
+    return () => pendingRequest.current?.abort();
   }, []);
 
   const categories = useMemo(() => buildCategoryTree(notes), [notes]);
@@ -42,13 +47,15 @@ const NotesFileManager = () => {
   }), [notes, selectedCategory, sortBy, showPinnedOnly, showArchivedOnly, searchQuery]);
 
   const fetchNotes = async () => {
+    pendingRequest.current?.abort();
+    const controller = new AbortController();
+    pendingRequest.current = controller;
+    setErrorMessage('');
     try {
-      const data = await notesAPI.getAll();
-      console.log('Fetched notes:', data);
-      const notesArray = Array.isArray(data) ? data : (data.notes || []);
-      setNotes(notesArray);
-    } catch (error) {
-      console.error('Error fetching notes:', error);
+      const result = await loadNotes(params => notesAPI.getAll(params, controller));
+      if (!controller.signal.aborted) setNotes(result);
+    } catch {
+      if (!controller.signal.aborted) setErrorMessage('Notizen konnten nicht geladen werden.');
     }
   };
 
@@ -122,6 +129,7 @@ const NotesFileManager = () => {
       tags: []
     });
     setTagInput('');
+    setErrorMessage('');
     setShowModal(true);
   };
 
@@ -140,15 +148,12 @@ const NotesFileManager = () => {
       tags: note.tags || []
     });
     setTagInput('');
+    setErrorMessage('');
     setShowModal(true);
   };
 
   const handleAddTag = () => {
-    const tag = tagInput.trim();
-    if (!tag) return;
-    if (!formData.tags.includes(tag)) {
-      setFormData({ ...formData, tags: [...formData.tags, tag] });
-    }
+    setFormData(data => ({ ...data, tags: mergeNoteTags(data.tags, tagInput) }));
     setTagInput('');
   };
 
@@ -173,8 +178,8 @@ const NotesFileManager = () => {
     try {
       await notesAPI.delete(noteToDelete.id);
       fetchNotes();
-    } catch (error) {
-      console.error('Error deleting note:', error);
+    } catch {
+      setErrorMessage('Die Notiz konnte nicht gelöscht werden.');
     } finally {
       setNoteToDelete(null);
     }
@@ -184,8 +189,8 @@ const NotesFileManager = () => {
     try {
       await notesAPI.update(note.id, { is_archived: !note.is_archived });
       fetchNotes();
-    } catch (error) {
-      console.error('Error archiving note:', error);
+    } catch {
+      setErrorMessage('Die Notiz konnte nicht aktualisiert werden.');
     }
   };
 
@@ -193,8 +198,8 @@ const NotesFileManager = () => {
     try {
       await notesAPI.update(note.id, { is_pinned: !note.is_pinned });
       fetchNotes();
-    } catch (error) {
-      console.error('Error pinning note:', error);
+    } catch {
+      setErrorMessage('Die Notiz konnte nicht aktualisiert werden.');
     }
   };
 
@@ -202,15 +207,21 @@ const NotesFileManager = () => {
     e.preventDefault();
     if (isSubmitting) return;
 
-    const fullCategory = formData.subcategory
-      ? `${formData.category}/${formData.subcategory}`.replace(/^\/+|\/+$/g, '')
-      : formData.category;
-
+    const category = [formData.category, formData.subcategory].join('/')
+      .split('/').map(part => part.trim()).filter(Boolean).join('/');
+    const title = formData.title.trim();
+    const content = cleanNoteHtml(formData.content);
+    if (!title || !stripHtml(content)) {
+      setErrorMessage('Bitte gib einen Titel und einen Inhalt ein.');
+      return;
+    }
+    if (category.length > 100) {
+      setErrorMessage('Die Kategorie darf höchstens 100 Zeichen enthalten.');
+      return;
+    }
     const noteData = {
-      title: formData.title,
-      content: formData.content,
-      category: fullCategory,
-      tags: formData.tags
+      title, content, category: category || null,
+      tags: mergeNoteTags(formData.tags, tagInput)
     };
 
     setIsSubmitting(true);
@@ -222,8 +233,8 @@ const NotesFileManager = () => {
       }
       setShowModal(false);
       fetchNotes();
-    } catch (error) {
-      console.error('Error saving note:', error);
+    } catch {
+      setErrorMessage('Die Notiz konnte nicht gespeichert werden.');
     } finally {
       setIsSubmitting(false);
     }
@@ -309,6 +320,7 @@ const NotesFileManager = () => {
         </div>
 
         <div className="main-content">
+          {!showModal && errorMessage && <p role="alert">{errorMessage}</p>}
           <div className="content-header">
             <div className="header-left">
               <h3>
@@ -480,10 +492,12 @@ const NotesFileManager = () => {
               </button>
             </div>
             <form onSubmit={handleSubmit}>
+              {errorMessage && <p role="alert">{errorMessage}</p>}
               <div className="form-group">
                 <label>Titel</label>
                 <input
                   type="text"
+                  maxLength={255}
                   value={formData.title}
                   onChange={(e) => setFormData({...formData, title: e.target.value})}
                   placeholder="Notiz-Titel eingeben..."
@@ -493,17 +507,14 @@ const NotesFileManager = () => {
 
               <div className="form-group">
                 <label>Kategorie</label>
-                <select
-                  value={formData.category}
-                  onChange={(e) => setFormData({...formData, category: e.target.value})}
-                >
-                  <option value="">Keine Kategorie</option>
-                  {categories.map(cat => (
-                    <option key={cat.path} value={cat.path}>
-                      {cat.path}
-                    </option>
+                <input list="note-categories" value={formData.category}
+                  onChange={e => setFormData({...formData, category: e.target.value})}
+                  placeholder="Keine Kategorie" />
+                <datalist id="note-categories">
+                  {[...new Set(notes.map(note => note.category).filter(Boolean))].map(path => (
+                    <option key={path} value={path} />
                   ))}
-                </select>
+                </datalist>
               </div>
 
               <div className="form-group">
@@ -544,7 +555,7 @@ const NotesFileManager = () => {
                 <label>Inhalt</label>
                 <LexicalEditor
                   value={formData.content || ''}
-                  onChange={(html) => setFormData({...formData, content: html})}
+                  onChange={(html) => setFormData(data => ({...data, content: html}))}
                   placeholder="Notiz-Inhalt eingeben..."
                 />
               </div>
@@ -585,7 +596,7 @@ const NotesFileManager = () => {
             <div className="view-content">
               <div 
                 className="view-html-content"
-                dangerouslySetInnerHTML={{ __html: viewNote.content || 'Kein Inhalt' }}
+                dangerouslySetInnerHTML={{ __html: cleanNoteHtml(viewNote.content) || 'Kein Inhalt' }}
               />
               <div className="view-meta">
                 {viewNote.category && (

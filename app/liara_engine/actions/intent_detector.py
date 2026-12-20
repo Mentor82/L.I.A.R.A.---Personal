@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 from typing import Dict, Optional
 
+from .note_intent import note_details, note_intent, REMINDER
 from .task_intent import task_details, task_intent
 from .event_time import parse_event_time, without_schedule
 
@@ -34,11 +35,6 @@ class IntentDetector:
             r'\b(?:termin|event|kalender).*\b(?:liste|übersicht|anzeig)',
             r'(?:was\s+steht\s+(?:heute|morgen|an))',
         ],
-        'list_notes': [
-            r'\b(?:zeig|show|liste|anzeig).*\b(?:notiz|note|erinnerung)',
-            r'\b(?:welche|was für|meine).*\b(?:notiz|note|erinnerung)',
-            r'\b(?:notiz|note|erinnerung).*\b(?:liste|übersicht|anzeig)',
-        ],
         # Create Events (Termine & zeitgebundene Erinnerungen)
         'create_event': [
             r'^\s*(?:bitte\s+)?erinnere?\s+mich\b.*?\bin\s+\d+\s*(?:stunden?|std|minuten?|min)\b',
@@ -46,13 +42,6 @@ class IntentDetector:
             r'\b(?:termin|meeting|besprechung|event).*(?:morgen|übermorgen|heute|nächste|um\s+\d+|\d+:\d+|\d+\s*uhr)',
             r'\b(?:erinner|remind).*\b(?:mich|me).*(?:morgen|übermorgen|heute|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|um\s+\d+|\d+:\d+|\d+\s*uhr|am\s+\d+)',
         ],
-        # Create Notes (Notizen & allgemeine Erinnerungen/Gedächtnis)
-        'create_note': [
-            r'\b(?:erstell|mach|hinzufüg|neu|speicher|schreib|notier).*\b(?:notiz|note)',
-            r'merk\s+(?:dir|es)',  # "merk dir", "merk es"
-            r'\b(?:erinner|remind).*\b(?:mich|me)',  # Allgemeine Erinnerung
-            r'(?:neue|create)\s+(?:erinnerung|reminder)',
-        ]
     }
     
     def detect(self, message: str) -> Optional[str]:
@@ -65,6 +54,12 @@ class IntentDetector:
         task = task_intent(message)
         if task:
             return task
+        note = note_intent(message)
+        reminder = REMINDER.match(message.strip())
+        if reminder and not note:
+            return None
+        if note and not reminder:
+            return note
         message_lower = message.lower()
         
         # Prüfe jeden Intent
@@ -73,8 +68,22 @@ class IntentDetector:
             if any(re.search(pattern, message_lower) for pattern in patterns):
                 return intent
         
-        return None
-    
+        return note
+
+    @staticmethod
+    def is_image_request(message: str, intent: Optional[str]) -> bool:
+        """A generic create/show verb alone does not request an image."""
+        if intent:
+            return False
+        return bool(re.search(
+            r"\b(?:zeichne|male?|visualisiere?|draw|paint)\b|"
+            r"\b(?:bild|bilder|foto|illustration|grafik|picture|image|photo)\b",
+            message, re.I,
+        )) and bool(re.search(
+            r"\b(?:zeichne|male|mal mir|visualisiere?|draw|paint|erstelle?|generiere?|"
+            r"zeige?|mache?|create|generate|show)\b", message, re.I,
+        ))
+
     def extract_event_details(self, message: str) -> Dict:
         """Extrahiert Event-Details aus Nachricht"""
         details = {
@@ -195,75 +204,8 @@ class IntentDetector:
         return task_details(message, datetime.now())
 
     def extract_note_details(self, message: str) -> Dict:
-        """Extrahiert Notiz-Details aus Nachricht"""
-        details = {
-            'title': None,
-            'content': message,
-            'category': None,
-            'tags': []
-        }
-        
-        # Extrahiere Titel mit verschiedenen Patterns
-        title_patterns = [
-            # Pattern 1: Mit Doppelpunkt "merk dir: TEXT" oder "Notiz: TEXT"
-            r'(?:notiz|note|merk\s+dir|merk\s+es|erinner|remind).*?:\s*(.+)',
-            # Pattern 2: Nach "dass" - "merk dir dass TEXT"
-            r'merk\s+(?:dir|es)\s+dass\s+(.+)',
-            # Pattern 3: Nach "an" - "erinnere mich an TEXT"
-            r'erinner.*?(?:an|at)\s+(.+)',
-            # Pattern 4: "remind me to TEXT"
-            r'remind\s+me\s+to\s+(.+)',
-            # Pattern 5: Mit Anführungszeichen
-            r'(?:notiz|note)\s+["\']([^"\']+)["\']',
-        ]
-        
-        for pattern in title_patterns:
-            match = re.search(pattern, message, re.IGNORECASE)
-            if match:
-                title_candidate = match.group(1).strip()
-                # Entferne Trigger-Wörter am Ende wenn vorhanden
-                title_candidate = re.sub(r'\s+(?:erstell|mach|speicher)$', '', title_candidate, flags=re.IGNORECASE)
-                details['title'] = title_candidate[:100]  # Max 100 Zeichen für Titel
-                break
-        
-        # Wenn kein Titel gefunden: Intelligenter Fallback
-        if not details['title']:
-            # Entferne Trigger-Wörter am Anfang
-            cleaned = re.sub(r'^(?:erstell|mach|neu|speicher|schreib|merk\s+dir|erinner|neue)\s+(?:eine\s+)?(?:notiz|note|erinnerung)?\s*:?\s*', '', message, flags=re.IGNORECASE)
-            cleaned = cleaned.strip()
-            
-            if cleaned and len(cleaned) > 2:
-                # Erste 50 Zeichen als Titel
-                details['title'] = cleaned[:50] + ('...' if len(cleaned) > 50 else '')
-            else:
-                # Absolute Fallback
-                details['title'] = message[:50] + ('...' if len(message) > 50 else '')
-        
-        # Content ist immer die Original-Nachricht
-        details['content'] = message
-        
-        # Extrahiere Kategorie
-        category_match = re.search(r'(?:kategorie|category):\s*(\w+)', message, re.IGNORECASE)
-        if category_match:
-            details['category'] = category_match.group(1)
-        else:
-            # Auto-Kategorie basierend auf Keywords
-            if re.search(r'(?:meeting|besprechung|call|protokoll)', message, re.IGNORECASE):
-                details['category'] = 'meetings'
-            elif re.search(r'(?:idee|idea|brainstorm)', message, re.IGNORECASE):
-                details['category'] = 'ideas'
-            elif re.search(r'(?:einkauf|shopping|kaufen|besorgen)', message, re.IGNORECASE):
-                details['category'] = 'shopping'
-            elif re.search(r'(?:arzt|doctor|health|gesundheit)', message, re.IGNORECASE):
-                details['category'] = 'health'
-        
-        # Extrahiere Tags
-        tags = re.findall(r'#(\w+)', message)
-        if tags:
-            details['tags'] = tags
-        
-        return details
-    
+        return note_details(message)
+
     def _extract_time(self, message: str) -> Optional[Dict]:
         try:
             start, end = parse_event_time(message, datetime.now())
