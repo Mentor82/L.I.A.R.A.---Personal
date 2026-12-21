@@ -33,6 +33,7 @@ from liara_engine.actions.intent_detector import get_intent_detector
 from liara_engine.actions.note_intent import note_intent
 from liara_engine.actions.task_intent import task_intent
 from liara_engine.nlp.task_continuation import is_text_resume
+from services.chat_reads import read_plan
 from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer
 from liara_engine.nlp.short_cues import needs_cue_context
 from liara_engine.memory.mood_system import MoodSystem
@@ -174,7 +175,7 @@ async def stream_chat(
     action_intent = None
     action_result = None
 
-    skip_actions = direct or is_text_resume(request.message)
+    skip_actions = direct or is_text_resume(request.message) or read_plan(request.message, request.images)
     if not skip_actions and needs_web_search:
         search_intent = get_embedding_service().detect_intent(request.message)
 

@@ -46,7 +46,7 @@ async def test_chat_parallel_reads_order_and_reuse(stream_environment):
         provider.return_value.chat_stream = stream
         executor.return_value.execute = execute
         events = decode([line async for line in gen.stream_ollama_response(
-            "Prüfe Kalender und Aufgaben.", user_id=1, session_lock=stream_environment.mock_lock)])
+            "Prüfe Kalender und Aufgaben für morgen.", user_id=1, session_lock=stream_environment.mock_lock)])
     assert started == ["list_tasks", "list_calendar_events"]
     assert requests[-1][1] is None
     results = [m for m in requests[-1][0] if m["role"] == "tool"]
@@ -190,7 +190,7 @@ async def test_cached_round_keeps_only_missing_requested_reads(stream_environmen
         provider.return_value.chat_stream = stream
         execute = executor.return_value.execute = AsyncMock(return_value={"success": True, "result": {}})
         events = decode([line async for line in gen.stream_ollama_response(
-            "Nutze list_tasks, list_notes und list_calendar_events.", user_id=1,
+            "Nutze list_tasks, list_notes und list_calendar_events für morgen.", user_id=1,
             session_lock=stream_environment.mock_lock)])
     assert offers[2:] == [{"list_tasks", "list_calendar_events"}, {"list_calendar_events"}, set()]
     assert [a.args[0].tool_name for a in execute.await_args_list] == ["list_notes", "list_tasks", "list_calendar_events"]

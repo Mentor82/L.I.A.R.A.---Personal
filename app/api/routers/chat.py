@@ -44,6 +44,7 @@ from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
 from services.clock_request import temporal_prompt
 from services.answer_quality import AnswerQuality
+from services.chat_reads import SUMMARY, read_context, read_plan
 from services.prompt_builder import (
     build_personality_and_instructions_block, build_diagram_instructions,
     build_safety_dimensioning_instructions, build_no_fabrication_instructions,
@@ -513,12 +514,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
     """
     Chat mit Liara über Ollama mit Intent Detection und Personalisierung
     """
-    # issue #13: captured before `db` potentially gets shadowed by the
-    # `with get_db_context() as db:` block further down (intent-action
-    # execution) - that block closes its own session on exit but leaves
-    # the name `db` bound to it for the rest of this function, so anything
-    # persisted afterward must use this captured reference, never `db`
-    # directly, to avoid touching an already-closed session.
+    # Nested DB contexts close their own session. Persist via the request session.
     request_db = db
 
     # Mirko Debug Logging
@@ -540,7 +536,8 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             )
         direct = local_reply(request.message, history=history)
         detector = get_intent_detector()
-        skip_actions = direct or is_text_resume(request.message)
+        plan = read_plan(request.message, request.attachments)
+        skip_actions = direct or plan or is_text_resume(request.message)
         intent = None if skip_actions else detector.detect(request.message)
         if not skip_actions and detector.is_image_request(request.message, intent):
             image_service = get_image_generation_service()
@@ -752,7 +749,6 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             backend_used = "linep" if cluster_configured() else "ollama"
         # === END HAILO INTEGRATION ===
         
-        # 5. Personalisiertes System Prompt basierend auf User
         personalized_context = _get_personalized_context(current_user)
 
 
@@ -773,7 +769,6 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             build_multipart_instructions(),
         ))
 
-        # 8. Normaler Chat wenn keine Aktion oder Aktion fehlgeschlagen
         from liara_engine.nlp.ollama_client import ask_liara, LIARA_SYSTEM_PROMPT
 
         # Tool-aware System-Prompt abrufen
@@ -785,7 +780,8 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             tool.name for tool in get_tool_registry().list_tools()
             if tool.name not in CHAT_DELEGATION_EXCLUDED_TOOLS
         )
-        tool_system_prompt = "" if no_tools else _get_tool_aware_system_prompt()
+        plan = plan if not no_tools and all(c["function"]["name"] in offered for c in plan) else []
+        tool_system_prompt = SUMMARY if plan else ("" if no_tools else _get_tool_aware_system_prompt())
 
         # Kombiniere: Global Prompt (falls vorhanden) + User Context + Time + Mood + Tools
         if global_system_prompt:
@@ -818,8 +814,10 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         if review and review.instruction:
             combined_prompt += f"\n\n{review.instruction}"
 
-        # === BACKEND ROUTING DECISION ===
-        # Nutze Backend Router um beste Inferenz-Engine zu wählen
+        if plan:
+            context_with_mood += await read_context(
+                plan, offered, get_tool_executor(), request, current_user.id, user_prefs["custom_instructions"]
+            )
         if legacy_routing and selected_backend == BackendType.HAILO and is_vision_request:
             # Vision über Hailo-8L (6W, 5ms latency)
             try:
@@ -872,11 +870,10 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             )
             backend_used = "linep" if cluster_configured() else "ollama"
             backend_fallback = False
-        # === END BACKEND ROUTING ===
         
         quality = AnswerQuality(request.message)
         tool_result = None
-        if not no_tools:
+        if not no_tools and not plan:
             response_text, tool_result = await _execute_tool_call_if_needed(
                 response_text, current_user.id, request.message, offered, user_prefs["custom_instructions"]
             )

@@ -27,6 +27,7 @@ from liara_engine.actions.local_reply import local_reply
 from services.tool_executor import get_tool_executor
 from services.tool_parser import ToolCall
 from services.tool_run import PLAN, ToolRun
+from services.chat_reads import SUMMARY, model_result, read_plan
 from services.tool_dispatch import InvalidToolCall, ToolDispatch
 
 from services.chat_stream.lock_guard import (
@@ -324,6 +325,10 @@ async def stream_ollama_response(
             yield event
 
         dispatch = ToolDispatch()
+        planned = read_plan(message, images) if user_id and ollama_tools and not action_result and not web_search_data else []
+        available = {schema["function"]["name"] for schema in ollama_tools or []}
+        if not all(c["function"]["name"] in available for c in planned):
+            planned = []
         normal_rounds = 3
         run = ToolRun(request=message)
         max_rounds = normal_rounds + max(0, len(run.named_reads) - 1)
@@ -357,7 +362,7 @@ async def stream_ollama_response(
             if iteration_tools is None and ollama_tools:
                 messages.append({
                     "role": "user",
-                    "content": "Es sind keine weiteren Tool-Aufrufe mehr möglich. Bitte beantworte die ursprüngliche Frage jetzt direkt mit den bisher erhaltenen Informationen. Kennzeichne fehlende Abfragen als ungeprüft, nicht als leere Listen."
+                    "content": SUMMARY if planned else "Es sind keine weiteren Tool-Aufrufe mehr möglich. Bitte beantworte die ursprüngliche Frage jetzt direkt mit den bisher erhaltenen Informationen. Kennzeichne fehlende Abfragen als ungeprüft, nicht als leere Listen."
                 })
 
             payload = ollama_payload(model, messages, temperature, num_predict, iteration_tools)
@@ -371,7 +376,13 @@ async def stream_ollama_response(
                 linep_calls=turn_tool_calls if transport == "linep" and iteration_tools else None,
             )
 
-            if transport == "linep":
+            if planned and iteration == 0:
+                # The application planned these reads. Validate and execute them through
+                # the same dispatch, lock and progress path as a native model batch.
+                turn_tool_calls = planned
+                completed = True
+                used_tools = True
+            elif transport == "linep":
                 async for event_kind, event_payload in _with_lock_lost_guard(
                     get_linep_provider().chat_stream(
                         model, messages, num_predict, temperature, tools=iteration_tools
@@ -506,12 +517,15 @@ async def stream_ollama_response(
                             if response_state.tasks:
                                 note_visible_checklist(messages)
 
-                        tool_message = {"role": "tool", "content": json.dumps(tool_result)}
+                        data = model_result(op, message) if planned else tool_result
+                        tool_message = {"role": "tool", "content": json.dumps(data)}
                         if tc.get("id"):
                             tool_message["tool_call_id"] = tc["id"]
                         messages.append(tool_message)
 
-                if run.executions == previous_count:
+                if planned:
+                    offered = None
+                elif run.executions == previous_count:
                     offered = run.remaining_reads(iteration_tools)
                 if event := publish(round_text.finish(response_state.tasks, terminal=False)):
                     yield event
