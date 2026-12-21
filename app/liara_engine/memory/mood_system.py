@@ -21,7 +21,7 @@ from sqlalchemy import text
 from core.database import SessionLocal
 from liara_engine.actions.local_reply import local_reply
 from liara_engine.nlp.short_cues import CUE_HINTS, needs_cue_context, short_cue
-from liara_engine.nlp.teasing import TEASING, bare_reaction, loss_report, reaction
+from liara_engine.nlp.teasing import TEASING, bare_reaction, incident_question, loss_report, reaction
 from api.models.mood_state import UserMoodState, MoodHistoryEntry
 from liara_engine.nlp.sentiment_analyzer import (
     get_sentiment_analyzer, SentimentCategory, speaker_text, tone_signal,
@@ -129,7 +129,7 @@ _RESPONSE_HINTS = {
         "Greife den geschilderten Datenverlust ausdrücklich auf. Frage konkret nach den "
         "fehlenden Dateien oder der letzten intakten Sicherung. Beispiel: „Welche Dateien "
         "fehlen dir seit dem Datenverlust?“ Ein bis zwei kurze Sätze "
-        "in der Du-Form. Keine Annahmen über Gefühle, keine Witze oder Rechtfertigungen. "
+        "in der Du-Form. Bleibe ernst, ohne Lachen, Emojis oder Annahmen über Gefühle. "
         "Keine Änderungen ausführen oder eine erfolgreiche Wiederherstellung behaupten."
     ),
 }
@@ -145,10 +145,8 @@ def checked_reply(interaction, answer):
     if not answer or not answer.strip():
         return answer
     text = answer.casefold()
-    if interaction == InteractionType.INCIDENT_CONTEXT:
-        concrete = re.search(r"\b(?:datei\w*|daten\w*|backup\w*|sicherung\w*|wiederherstell\w*)\b", text)
-        if not concrete or "?" not in text or re.search(r"[😂🤣😉😊😄]|du spinnst|scherz", text):
-            return "Welche Dateien fehlen dir nach dem Datenverlust, und gibt es noch eine intakte Sicherung?"
+    if interaction == InteractionType.INCIDENT_CONTEXT and not incident_question(answer):
+        return "Welche Dateien fehlen dir nach dem Datenverlust, und gibt es noch eine intakte Sicherung?"
     if interaction == InteractionType.PLAYFUL_REPLY and re.search(
         r"\b(?:dank\w*|lob|kompliment\w*|beleidig\w*|unhöflich|respektlos)\b", text
     ):

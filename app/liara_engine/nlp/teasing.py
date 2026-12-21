@@ -52,6 +52,23 @@ def bare_reaction(message: str) -> bool:
     return bool(_REACTION.fullmatch(message))
 
 
+_LEVITY = re.compile(
+    r"[😂🤣😉😊😄😅😆😁🤭😜]|du spinnst|\b(?:ha(?:ha)+|he(?:he)+|hi(?:hi)+|lol|witz\w*|scherz\w*)\b",
+    re.I,
+)
+_RECOVERY_TOPIC = re.compile(
+    r"\b(?:datei(?:en)?|daten|dokumente?|backups?|sicherung\w*|wiederherstell\w*)\b", re.I
+)
+
+
+def incident_question(answer: str) -> bool:
+    """The question itself must address the loss, not an earlier sentence."""
+    if _LEVITY.search(answer):
+        return False
+    return any(_RECOVERY_TOPIC.search(question)
+               for question in re.findall(r"[^.!?…\n]+\?", answer))
+
+
 def loss_report(text: str) -> bool | None:
     """A later loss in the same statement overrides an earlier all-clear."""
     for clause in reversed(re.split(r"[,;.!]|\b(?:aber|doch|allerdings)\b", text)):

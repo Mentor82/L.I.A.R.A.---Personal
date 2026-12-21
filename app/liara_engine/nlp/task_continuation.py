@@ -24,6 +24,9 @@ _SKIP = re.compile(
     r"keine? (?:tröstung|trost|aufmunterung)|nur (?:die aufgabe|den plan)(?=[.!?]*$))\b"
 )
 _TEXT_ONLY = re.compile(r"\b(?:nur als text|nur (?:hier )?im chat|ohne (?:tools|werkzeuge))\b")
+_INVITATION = re.compile(r"\beinladung(?:stext)?\b")
+_SENTENCES = re.compile(r"\b(?:satz|sätze|satzergänzungen)\b")
+_CREATIVE = re.compile(r"\b(?:ideen|vorschläge|kreativ\w*|erfinde|fantasie\w*)\b")
 
 _TASK = (
     "Bearbeite nur die noch offenen Punkte des vorhandenen Entwurfs "
@@ -33,9 +36,6 @@ _TASK = (
     "Erfinde keine Daten, Kontaktdaten, örtlichen Gegebenheiten, Wege oder Ausstattung. "
     "Bei Satzergänzungen pro Punkt genau ein kurzer, einfacher Hauptsatz. "
     "Verwende dafür ausschließlich die vom Nutzer vorgegebenen Informationen. "
-    "Bei Ergänzungen zu Einladungen gilt: Sprich die Empfänger mit einer direkten Bitte im Imperativ an. "
-    "Baue jeden Satz nur aus Verb, Anrede und genanntem Wunsch auf. "
-    "Streiche sämtliche weiteren Aussagen über Leistungen, Infrastruktur und Verfügbarkeit. "
     "Bearbeite die im Verlauf benannten Punkte direkt, sofern alle nötigen Fakten vorliegen. "
     "Der vollständige Entwurf ist dafür nicht erforderlich. Ist unklar, was fehlt, "
     "frage kurz danach."
@@ -56,6 +56,7 @@ _NEGATED_GOOD = re.compile(r"\bnicht (?:so )?gut$")
 class Continuation:
     instruction: str
     text_only: bool
+    invitation_source: str = ""
 
 
 def continuation(message: str, history=None) -> Continuation | None:
@@ -73,7 +74,12 @@ def continuation(message: str, history=None) -> Continuation | None:
         (turn.get("content") or "" for turn in reversed(history or []) if turn.get("role") == "user"),
         "",
     )
-    text_only = bool(_TEXT_ONLY.search(text) or _TEXT_ONLY.search(speaker_text(previous).casefold()))
+    prior = speaker_text(previous).casefold()
+    text_only = bool(_TEXT_ONLY.search(text) or _TEXT_ONLY.search(prior))
+    source = ""
+    if (text_only and _INVITATION.search(prior) and _SENTENCES.search(prior)
+            and not _CREATIVE.search(f"{prior} {text}")):
+        source = f"{previous} {message}"
     if _SKIP.search(text):
         tone = _SKIP_TONE
     elif _POSITIVE.search(report[0]) and not _NEGATED_GOOD.search(report[0]):
@@ -83,4 +89,4 @@ def continuation(message: str, history=None) -> Continuation | None:
     hint = f"{tone} {_TASK}"
     if text_only:
         hint += " Liefere nur Text im Chat, ohne Werkzeugaufrufe oder Checklisten-Widgets."
-    return Continuation(hint, text_only)
+    return Continuation(hint, text_only, source)

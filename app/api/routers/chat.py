@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
-from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
+from liara_engine.memory.mood_system import MoodSystem
+from liara_engine.nlp.reply_review import reply_review
 from liara_engine.nlp.task_continuation import continuation
 from services.linep_provider import LinepOutputLimitError
 from services.chat_model_info import (
@@ -782,9 +783,9 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         from liara_engine.nlp.ollama_client import ask_liara, LIARA_SYSTEM_PROMPT
 
         # Tool-aware System-Prompt abrufen
-        check_reply = needs_reply_check(request.message, interaction_type)
         followup = continuation(request.message, history)
-        no_tools = check_reply or (followup is not None and followup.text_only)
+        review = reply_review(request.message, interaction_type, followup)
+        no_tools = review is not None or (followup is not None and followup.text_only)
         tool_system_prompt = "" if no_tools else _get_tool_aware_system_prompt()
 
         # Kombiniere: Global Prompt (falls vorhanden) + User Context + Time + Mood + Tools
@@ -814,6 +815,9 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 context_with_mood += "\n\nBisheriger Gesprächsverlauf (nur Kontext):\n" + json.dumps(
                     history, ensure_ascii=False
                 )
+
+        if review and review.instruction:
+            combined_prompt += f"\n\n{review.instruction}"
 
         # === BACKEND ROUTING DECISION ===
         # Nutze Backend Router um beste Inferenz-Engine zu wählen
@@ -885,8 +889,8 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 custom_system_prompt=combined_prompt
             )
         
-        if check_reply:
-            response_text = checked_reply(interaction_type, response_text)
+        if review:
+            response_text = review.check(response_text)
         new_mood = finish_mood(response_text)
         # Mirko Debug Logging
         if should_log_for_user(current_user.username):

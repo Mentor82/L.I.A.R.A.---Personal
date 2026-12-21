@@ -16,7 +16,8 @@ import httpx
 
 from core.database import SessionLocal
 from core.mirko_logger import get_mirko_logger, should_log_for_user
-from liara_engine.memory.mood_system import MoodSystem, checked_reply, needs_reply_check
+from liara_engine.memory.mood_system import MoodSystem
+from liara_engine.nlp.reply_review import reply_review
 from liara_engine.nlp.task_continuation import continuation
 from services.config_service import get_config_service
 from services.linep_provider import get_linep_provider, linep_enabled, LinepOutputLimitError, LinepUnavailableError
@@ -162,7 +163,7 @@ async def stream_ollama_response(
     def record_content(part):
         nonlocal full_response_text, turn_content
         turn_content += part
-        if check_reply:
+        if review:
             return None
         full_response_text += part
         try:
@@ -258,6 +259,9 @@ async def stream_ollama_response(
         followup = continuation(message, conversation_history)
         if followup:
             system_prompt += f"\n\nFür diese Antwort gilt: {followup.instruction}"
+        review = None if images or action_result or web_search_data else reply_review(message, interaction_type, followup)
+        if review and review.instruction:
+            system_prompt += f"\n\n{review.instruction}"
 
         context_res = await prepare_context(
             system_prompt, conversation_history, message, vision_context, session_id, model, memory_context
@@ -266,10 +270,7 @@ async def stream_ollama_response(
         if context_res.memory_items is not None:
             memory_context = context_res.memory_items
 
-        # Hold only standalone teasing until its short answer can be checked.
-        # The browser and the database must receive the same final text.
-        check_reply = not (images or action_result or web_search_data) and needs_reply_check(message, interaction_type)
-        no_tools = check_reply or (followup is not None and followup.text_only)
+        no_tools = review is not None or (followup is not None and followup.text_only)
         ollama_tools = None if no_tools else chat_tools(supports_tools, model, user_id, session_id)
 
         # The real, post-compaction prompt size for this turn - not the same
@@ -498,8 +499,8 @@ async def stream_ollama_response(
                 return
             break
 
-        if check_reply:
-            full_response_text = checked_reply(interaction_type, turn_content)
+        if review:
+            full_response_text = review.check(turn_content)
             yield f"data: {json.dumps({'type': 'content', 'text': full_response_text})}\n\n"
 
         mood_updated = False
