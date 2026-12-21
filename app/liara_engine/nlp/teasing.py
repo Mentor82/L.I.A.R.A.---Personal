@@ -22,7 +22,7 @@ _CORRECTION = re.compile(
 )
 _CRITICISM = re.compile(
     rf"(?:{_REACTION.pattern})?dein (?:backup[- ]?tipp|vorschlag zum backup) "
-    r"(?:hilft (?:mir )?nicht|war (?:falsch|daneben)|passt nicht)[!.\s😂😄😉🤣😅🤭]*", re.I
+    r"(?:hilft (?:mir )?nicht|(?:ist|war) (?:falsch|daneben)|passt nicht)[!.\s😂😄😉🤣😅🤭]*", re.I
 )
 _CAUSE = r"(?:wegen des datenverluste?s|über den datenverlust)"
 _FEELING = r"(?:(?:wirklich|echt|sehr) )?(?:frustriert|genervt|sauer|verärgert)"

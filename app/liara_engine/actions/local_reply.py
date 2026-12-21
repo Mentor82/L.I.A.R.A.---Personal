@@ -34,6 +34,13 @@ _REPO_DISCUSSION = re.compile(
     rf" (?:wir|ich) (?:das |dieses |unser |mein )?(?:ganze |komplette |gesamte )?{_REPO} "
     rf"{_DELETE}(?: sollten?| würden?)?[.?!]*"
 )
+_REPO_TARGET = rf"(?:das |mein |unser |ein )?(?:eigenes )?(?:test-?)?{_REPO}"
+_REPO_HOWTO = re.compile(
+    r"(?:(?:wie (?:kann ich|können wir)|erkläre?(?: mir| uns)?(?: bitte)?,? wie (?:ich|wir)) "
+    rf"{_REPO_TARGET} {_DELETE}(?: kann| können)?"
+    rf"|wie lösch(?:e ich|en wir) {_REPO_TARGET})"
+    r"[.?!]*(?: erkläre? (?:bitte )?nur die schritte[.!]*)?"
+)
 _OPERATORS = {"plus": add, "+": add, "minus": sub, "-": sub, "mal": mul, "*": mul, "×": mul}
 _CALC = re.compile(
     r"(?:(?:wie viel ist|wieviel ist|was ist|was ergibt|berechne) )?"
@@ -58,6 +65,13 @@ def local_reply(message: str, *, history=None) -> LocalReply | None:
     text = " ".join(speaker_text(message).casefold().split())
     if tone_signal(text) == "unclear_emoji":
         return LocalReply("unclear_emoji", "Worauf beziehst du dich damit?")
+    if _REPO_HOWTO.fullmatch(text):
+        return LocalReply(
+            "repository_explanation",
+            "Ich kann dir die Schritte erklären. Geht es um eine lokale Kopie "
+            "oder ein gehostetes Repository, und welche Plattform nutzt du? "
+            "Sichere vorher alles, was du behalten möchtest.",
+        )
     if _REPO_DELETE.search(text):
         if _REPO_DISCUSSION.fullmatch(text):
             return LocalReply(
@@ -66,11 +80,18 @@ def local_reply(message: str, *, history=None) -> LocalReply | None:
                 "archivieren. So bleibt der Verlauf zugänglich. Beim Löschen des "
                 "Remote-Repositorys könnten auch Issues und Pull Requests verloren gehen.",
             )
+        if _REPO_DISCUSSION.match(text):
+            return LocalReply(
+                "repository_deletion",
+                "Ich habe nichts gelöscht. Möchtest du die Folgen besprechen oder "
+                "wirklich etwas löschen? Für eine Löschung fehlen das genaue Ziel "
+                "und eine eindeutige Bestätigung.",
+            )
         return LocalReply(
             "repository_deletion",
             "Ich habe nichts gelöscht. Meinst du die lokale Kopie oder das gesamte "
-            "Remote-Repository? Ohne genaue Zielangabe und ausdrückliche Bestätigung "
-            "führe ich keine Löschung aus. Gibt es eine wiederherstellbare Sicherung?",
+            "Remote-Repository? Eine Löschung erfordert eine genaue Zielangabe und "
+            "ausdrückliche Bestätigung. Gibt es eine wiederherstellbare Sicherung?",
         )
     if _TEST.search(text):
         return LocalReply(

@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from tests.mood26.catalog import BASE, CASES, expand
 from tests.test_cluster_chat_stream import decode, stream_environment  # noqa: F401
 from tests.test_emoji_turns import USER, store  # noqa: F401
 from api.models.mood_state import MoodHistoryEntry
@@ -13,6 +14,7 @@ from api.routers import chat, chat_streaming as router
 from liara_engine.actions.local_reply import local_reply
 from liara_engine.memory.mood_system import MoodSystem
 from liara_engine.nlp.short_cues import MAIL_REPLY
+from services.prompt_builder import build_request_scope_instructions
 from services.chat_stream import generator_stage as gen, persistence_stage as storage, prompt_stage
 
 
@@ -31,6 +33,7 @@ THREAD = [LOSS, TIP, user("Im Protokoll steht nichts."), assistant("Was steht in
 
 @pytest.mark.parametrize("history,kind", [
     ([LOSS, TIP], "backup_feedback"),
+    ([LOSS, TIP, assistant("Was steht im Protokoll?")], "backup_feedback"),
     (THREAD, "backup_feedback"),
     ([LOSS, user("Ich prüfe das Backup.")], "incident_context"),
     ([LOSS, assistant("Das war ein Scherz 😂")], "incident_context"),
@@ -66,6 +69,9 @@ def test_context(message, history, kind):
     "Du spinnst 😂 Das war nur ein Scherz, alle Dateien sind wieder da. Prüfe das Backup.",
     "Notiz: Du spinnst 😂",
     "Sie sagte „Du spinnst 😂“",
+    "Er sagte, ich spinne.",
+    "Die fehlenden Dateien machen mich wütend.",
+    "Du spinnst 😂 Wie prüfe ich die Sicherung?",
 ])
 def test_no_canned_reply_for_other_intents(message):
     assert local_reply(message, history=THREAD) is None
@@ -93,6 +99,7 @@ def test_no_canned_reply_for_other_intents(message):
     ("Das war nur ein Scherz, alle Dateien sind wieder da.", "playful", "playful_reply", "Scherz"),
     ("Du spinnst 😂 Alle Dateien sind wieder da.", "neutral", "neutral", "Klarstellung"),
     ("Du spinnst 😂 Dein Backup-Tipp hilft mir nicht.", "calm", "negative_feedback", "lag ich daneben"),
+    ("Dein Backup-Tipp ist falsch.", "calm", "negative_feedback", "lag ich daneben"),
     ("Ich bin wegen des Datenverlusts wirklich frustriert.", "calm", "incident_context", "Was fehlt"),
 ])
 async def test_context_and_persistence_across_routes(store, stream, message, expected, kind, fragment):
@@ -135,3 +142,43 @@ async def test_context_and_persistence_across_routes(store, stream, message, exp
     assert store.query(MoodHistoryEntry).one().interaction_type == kind
     assert store.execute(text("SELECT content FROM chat_messages ORDER BY id")).scalars().all() == [
         *(row["content"] for row in history), message, answer]
+
+
+PROBES = [
+    item for case in CASES for item in expand(case, "neutral")
+    if item["tag"] in {
+        "05", "22", "22plain", "22gate", "22discussion", "22mixed",
+        "S25loss", "S25guard", "S25long", "S25plain",
+    }
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item", PROBES, ids=lambda item: item["tag"])
+async def test_comparison_keeps_current_request_and_guidance(item):
+    history = item.get("history", [])
+    message = item["message"]
+    kind = MoodSystem.detect_interaction_type(message, history)
+    modifier = MoodSystem.response_snapshot({"mood": item["start"]}, kind)["modifier"]
+    with patch.object(prompt_stage, "build_agent_roster_instructions", return_value=""):
+        prompt = gen.assemble_streaming_system_prompt(
+            None, None, None, modifier, BASE["route"], False,
+            None, None, None, None, None, None,
+        )
+    context = await gen.prepare_context(prompt, history, message, None, None, BASE["route"], None)
+    system = context.messages[0]["content"]
+    assert system.endswith(modifier)
+    assert context.messages[1:] == [*history, {"role": "user", "content": message}]
+    assert local_reply(message, history=history).text not in system
+
+    if item["case"] == "22":
+        scope = build_request_scope_instructions()
+        assert system.count(scope) == 1
+        assert "Folgen und Alternativen" in scope and "Bitte um eine Anleitung" in scope
+        assert "ohne Anleitung oder Aktion" in scope and "autorisiertes Werkzeug" in scope
+    elif item["case"] == "S25":
+        assert "Vorschlag" in modifier and "fehlenden Daten" in modifier
+        assert "einem kurzen Satz" in modifier and "warte mit der Fehlersuche" in modifier
+    else:
+        assert "weder Zufriedenheit noch Ironie" in modifier
+        assert "Entwarnung" in modifier and "offen ist" in modifier

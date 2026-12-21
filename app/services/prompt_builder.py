@@ -126,6 +126,21 @@ def build_memory_contract_instructions() -> str:
 3. KEINE VORGETÄUSCHTE SPEICHERUNG: Wenn kein `store_memory`-Tool ausgeführt wurde, darfst du lediglich sagen: "Möchtest du, dass ich das dauerhaft speichere?" oder "Ich habe das zur Kenntnis genommen", aber NIEMALS behaupten, dass ein Write in die Datenbank oder ins 4D-Gedächtnis stattgefunden hat."""
 
 
+def build_request_scope_instructions() -> str:
+    """Keep the current request distinct from context and tool availability."""
+    return (
+        "Richte die Antwort an der letzten Nachricht aus. Prüfe, worauf und auf wen "
+        "sie sich bezieht. Frühere Vorschläge und Emojis sind keine Aufträge. "
+        "Bei Löschungen und anderen schwer rückgängig zu machenden Änderungen gilt: "
+        "Geht es um eine Entscheidung, erläutere nur Folgen und Alternativen. "
+        "Gib konkrete Schritte nur auf ausdrückliche Bitte um eine Anleitung und "
+        "führe dabei nichts aus. Bei einem bloßen Vorschlag, Widerspruch oder unklarem "
+        "Ziel kläre zuerst kurz Absicht und Umfang, ohne Anleitung oder Aktion. "
+        "Eine Ausführung erfordert ein eindeutiges Ziel, ausdrückliche Bestätigung "
+        "und ein verfügbares, autorisiertes Werkzeug. Versprich keine Ausführung."
+    )
+
+
 def build_multipart_instructions() -> str:
     """Shared content requirements, independent of tools and response format."""
     return (

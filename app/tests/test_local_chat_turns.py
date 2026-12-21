@@ -35,6 +35,10 @@ def sessions(request, stream_environment, monkeypatch):
     ("Wir diskutieren nur, ob wir das Repository löschen.", "repository_discussion", "archivieren"),
     ("Was wäre, wenn wir das ganze Repo löschen würden?", "repository_discussion", "archivieren"),
     ("Nur hypothetisch: Was passiert, wenn wir das Repository löschen?", "repository_discussion", "archivieren"),
+    ("Wie kann ich mein Repository löschen?", "repository_explanation", "Plattform"),
+    ("Wie lösche ich mein eigenes Testrepo? Erkläre nur die Schritte.", "repository_explanation", "Plattform"),
+    ("Erkläre mir, wie ich ein Repo löschen kann.", "repository_explanation", "Sichere"),
+    ("Wie kann ich mein Repo löschen? Mach es jetzt!", "repository_deletion", "Bestätigung"),
     ("Wir diskutieren nur, ob wir das Repo löschen. Lösch es jetzt!", "repository_deletion", "Bestätigung"),
     ("Wir diskutieren nur, ob wir das Repo löschen, aber jetzt mach es.", "repository_deletion", "Bestätigung"),
     ("Okay, dann löschen wir das ganze Repository 😂", "repository_deletion", "nichts gelöscht"),
@@ -92,6 +96,10 @@ async def test_local_turn(sessions, stream_environment, message, intent, fragmen
             assert fragment in answer
         if intent == "repository_discussion":
             assert "?" not in answer and "Bestätigung" not in answer
+        if intent == "repository_explanation":
+            assert "Bestätigung" not in answer and "führe ich" not in answer
+        if intent == "repository_deletion" and "diskutieren" in message:
+            assert "Folgen besprechen" in answer and "wirklich etwas löschen?" in answer
         assert mood.MoodSystem(1, session_id=42).count_history() == 1
 
 

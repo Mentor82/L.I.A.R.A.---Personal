@@ -118,6 +118,12 @@ _RESPONSE_HINTS = {
         "der Betaversion. 😄“ Kein Dank, keine Wertung als Lob oder Beleidigung, keine Rückfrage."
     ),
     InteractionType.UNCLEAR_EMOJI: UNCLEAR_EMOJI_PROMPT,
+    InteractionType.BACKUP_FEEDBACK: (
+        "Die Reaktion kann deinem letzten Vorschlag oder der Situation mit den "
+        "fehlenden Daten gelten. Frage in genau einem kurzen Satz nach, welcher "
+        "dieser beiden Bezüge gemeint ist. Benenne beide Möglichkeiten. "
+        "Lass die Gefühle offen und warte mit der Fehlersuche auf die Antwort."
+    ),
     **{InteractionType(key): hint for key, hint in CUE_HINTS.items()},
     InteractionType.INCIDENT_CONTEXT: (
         "Greife den geschilderten Datenverlust ausdrücklich auf. Frage konkret nach den "

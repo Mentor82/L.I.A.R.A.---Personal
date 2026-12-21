@@ -68,6 +68,18 @@ def test_ambiguous_feedback_uses_only_recent_status(context, fragment):
     assert fragment in reply.text
 
 
+@pytest.mark.parametrize("message", [
+    "Ja, der Build ist erfolgreich, danke!",
+    "Alles bestens, ich bin wirklich zufrieden.",
+    "Jaja, alles bestens. Der Fehler ist behoben.",
+    "Sie schrieb: „Jaja, alles bestens.“",
+    "Jaja, was steht heute an?",
+])
+def test_clear_feedback_and_other_speakers_keep_their_own_intent(message):
+    assert local_reply(message) is None
+    assert MoodSystem.detect_interaction_type(message).value != "ambiguous_feedback"
+
+
 FAILED = {"role": "assistant", "content": "Der Build ist fehlgeschlagen."}
 SUCCESS = {"role": "assistant", "content": "Der Build war erfolgreich."}
 PRAISE = "Das hast du ja großartig hinbekommen"

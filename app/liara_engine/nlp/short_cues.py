@@ -6,7 +6,12 @@ CUE_HINTS = {
     "reported_emotion": "Ordne das Gefühl der beschriebenen Person zu. Lass die Stimmung des Nutzers offen.",
     "assistant_feelings": "Erkläre den Antwortstil ohne eigenes emotionales Erleben zu behaupten.",
     "mail_hint": "Frage nach der gemeinten Nachricht. Behaupte keinen Postfachzugriff.",
-    "ambiguous_feedback": "Halte die Bedeutung offen. Unterstelle weder Lob noch Ironie.",
+    "ambiguous_feedback": (
+        "Die Rückmeldung ist mehrdeutig. Unterstelle weder Zufriedenheit noch Ironie. "
+        "Frage in einem kurzen Satz, ob es so passt oder noch etwas offen ist. "
+        "Bei eindeutiger Entwarnung im direkten Kontext genügt eine kurze Bestätigung. "
+        "Keine Bewertung des Befindens, kein Themenwechsel."
+    ),
     "build_feedback": "Greife den gemeldeten Buildfehler auf. Unterstelle weder Lob noch eine Ursache.",
     "request_pause": "Bestätige die Gesprächspause kurz, ohne Rückfrage oder Gesprächsangebot.",
     "qualified_feedback": "Bleibe bei der Bewertung der Sache. Leite daraus keine persönliche Stimmung ab.",

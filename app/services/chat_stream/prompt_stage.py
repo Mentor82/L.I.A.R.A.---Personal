@@ -23,6 +23,7 @@ from services.prompt_builder import (
     build_safety_dimensioning_instructions,
     build_no_fabrication_instructions,
     build_multipart_instructions,
+    build_request_scope_instructions,
     build_memory_contract_instructions,
     build_task_list_instructions,
     build_factcheck_instructions,
@@ -244,8 +245,6 @@ Deine Art zu kommunizieren:
 
 Aktuelle Zeit: {build_temporal_context()}
 
-Aktueller Mood-Modifier: {mood_modifier}
-
 {build_personality_and_instructions_block(username, personality, custom_instructions)}
 
 WICHTIG - Formatierung deiner Antworten (Markdown):
@@ -347,4 +346,5 @@ Formatiere deine Antworten automatisch je nach Inhalt:
             f"{vision_context}"
         )
 
-    return prompt
+    # Keep the current turn's guidance together after the generic tool catalog.
+    return f"{prompt}\n\n{build_request_scope_instructions()}\n\nFür diese Antwort gilt: {mood_modifier}"
