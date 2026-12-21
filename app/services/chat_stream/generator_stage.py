@@ -56,7 +56,7 @@ from services.chat_stream.generator_helpers import (
     web_search_events, _answer_error, tool_result_events,
 )
 from services.chat_stream.response_blocks import ResponseBlocks, ResponseState
-from services.chat_stream.round_text import RoundText
+from services.chat_stream.round_text import RoundText, requested_progress
 from services.answer_quality import AnswerQuality
 from services.chat_stream.request_stage import chat_tools, ollama_payload, prepare_context
 
@@ -160,6 +160,7 @@ async def stream_ollama_response(
     full_response_text = ""
     response_state = ResponseState()
     quality = AnswerQuality(message)
+    progress = requested_progress(message)
     round_text = None
     total_prompt_tokens = 0
     total_eval_tokens = 0
@@ -355,7 +356,7 @@ async def stream_ollama_response(
 
             # LiNeP raises on missing COMPLETED. Ollama requires explicit done.
             completed = transport == "linep"
-            round_text = RoundText(full_response_text, quality)
+            round_text = RoundText(full_response_text, quality, progress)
             turn_tool_calls = []
             blocks = ResponseBlocks(
                 response_state, record_content, user_id, None if no_tools else session_id,
@@ -450,6 +451,12 @@ async def stream_ollama_response(
                     "tool_calls": turn_tool_calls
                 })
 
+                # Send the requested preface before "running" and execution.
+                # Preserve the provider's raw content in the tool history above.
+                if iteration == 0:
+                    first_tool = turn_tool_calls[0]["function"]["name"]
+                    if event := publish(round_text.before_tool(first_tool)):
+                        yield event
                 tool_executor = get_tool_executor()
                 for tc in turn_tool_calls:
                     _check_lock_held()

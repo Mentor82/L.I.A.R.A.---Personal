@@ -72,6 +72,47 @@ def _without_checklist(text: str, tasks: list[dict], prefix: str) -> str:
     return "".join(kept)
 
 
+# Only short, explicitly requested progress text for a clock lookup. Never
+# reflect arbitrary quoted instructions, Markdown or a claimed tool outcome.
+_PROGRESS = re.compile(
+    r"(?:^|(?<=[.!?])\s+)(?:bitte\s+|please\s+)?(?:"
+    r"erste nachricht:\s*(?:nur\s+)?|"
+    r"(?:sende|schreibe|gib) zuerst [^:\n]{0,80}fortschrittsmeldung[^:\n]{0,60}:\s*|"
+    r"first send [^:\n]{0,80}before calling the tool\.\s*write exactly:\s*)"
+    r'[„“"]?('
+    r"(?:uhr)?zeit(?:vergleich|abfrage|prüfung)(?: läuft)?|"
+    r"(?:ich )?(?:prüfe|vergleiche|ermittle) (?:gerade )?(?:die )?(?:uhrzeit|ortszeit|zeitzonen)|"
+    r"(?:checking|looking up|comparing|fetching)(?: (?:the )?(?:local |current )?time(?: zones)?)?(?: now)?"
+    r')([.!…]?)[“”"]?(?=\s|$)', re.I,
+)
+
+
+def requested_progress(message: str) -> str:
+    message = message.strip()
+    match = _PROGRESS.search(message)
+    if match and re.search(r"\bget_current_time\b", message[match.end():], re.I):
+        return match[1] + match[2]
+    return ""
+
+
+def _after_progress(text: str, progress: str, final: bool) -> str | None:
+    """Wait for fragmented Markdown and strip only an already displayed prefix."""
+    variants = (progress, f"**{progress}**", f"__{progress}__")
+    while text:
+        if not final and any(v.startswith(text) for v in variants):
+            return None
+        seen = next((v for v in variants if text.startswith(v)), None)
+        if not seen:
+            break
+        rest = text[len(seen):]
+        if rest and not rest[0].isspace() and not rest.startswith(progress):
+            if not final and progress.startswith(rest):
+                return None
+            break
+        text = rest.lstrip()
+    return text if text or final else None
+
+
 def _join_round(previous: str, current: str, *, final: bool) -> str | None:
     """Wait only while new text could repeat a complete sentence or paragraph."""
     prior = previous.strip()
@@ -99,15 +140,37 @@ def _join_round(previous: str, current: str, *, final: bool) -> str | None:
 class RoundText:
     """Keep the original turn for tool history and emit only displayable deltas."""
 
-    def __init__(self, previous: str, quality: AnswerQuality | None = None):
+    def __init__(self, previous: str, quality: AnswerQuality | None = None, progress: str = ""):
+        self.progress = progress
         self.previous = previous
         self.quality = quality
         self.raw = ""
         self.sent = 0
         self.buffering = False
 
+    def before_tool(self, name: str) -> str:
+        if not self.progress or self.previous or name != "get_current_time":
+            return ""
+        if not self.raw.strip():
+            self.sent = len(self.raw)
+            return self.progress
+        if self.raw.strip() == self.progress:
+            return self.finish(None, terminal=False)
+        return ""
+
+    def _join(self, text: str, *, final: bool) -> str | None:
+        if self.progress and self.previous.strip() in (
+            self.progress, f"**{self.progress}**", f"__{self.progress}__"
+        ):
+            text = _after_progress(text.lstrip(), self.progress, final)
+            if text is None:
+                return None
+        return _join_round(self.previous, text, final=final)
+
     def feed(self, part: str, tasks: list[dict] | None) -> str:
         self.raw += part
+        if self.progress and not self.raw.strip():
+            return ""
         if self.quality and self.quality.hold(self.raw):
             return ""
         if self.buffering or tasks:
@@ -124,7 +187,7 @@ class RoundText:
             self.buffering = "[" in self.raw[match.start():match.end()]
         delta = self.raw[self.sent:end]
         if not self.sent:
-            delta = _join_round(self.previous, delta, final=False)
+            delta = self._join(delta, final=False)
             if delta is None:
                 return ""
         self.sent = end
@@ -139,4 +202,4 @@ class RoundText:
             pending = _without_checklist(pending, tasks, self.raw[:self.sent])
         if self.sent:
             return pending
-        return _join_round(self.previous, pending, final=True) or ""
+        return self._join(pending, final=True) or ""

@@ -7,7 +7,7 @@ import pytest
 
 from tests.test_cluster_chat_stream import decode, stream_environment  # noqa: F401
 from services.chat_stream import generator_stage as gen
-from services.chat_stream.round_text import RoundText
+from services.chat_stream.round_text import RoundText, requested_progress
 from services.task_splitter import parse_task_items
 
 LIST = "- [ ] Lesen\n- [ ] Prüfen\n- [ ] Abschließen"
@@ -16,7 +16,7 @@ TIP = "Du kannst die einzelnen Punkte nach und nach abhaken, sobald du sie erled
 LIVE = INTRO + "\n\n" + LIST.replace("\n", "  \n") + "  \n\n" + TIP
 
 
-async def run(env, rounds, width=1):
+async def run(env, rounds, width=1, *, message="Prüfe den Ablauf.", trace=None):
     requests = []
 
     async def stream(model, messages, *args, **kwargs):
@@ -30,6 +30,8 @@ async def run(env, rounds, width=1):
             yield "tool_call", json.dumps({"id": str(len(requests)), "function": {"name": name, "arguments": args}})
 
     async def execute(call, *args, **kwargs):
+        if trace is not None:
+            trace.append(("execute", call.tool_name))
         if call.tool_name == "update_task_checklist":
             return {"success": True, "result": {"type": "tasks", "items": parse_task_items(call.parameters["markdown"])}}
         return {"success": True, "result": {"formatted": "12:04"}}
@@ -41,10 +43,18 @@ async def run(env, rounds, width=1):
     ):
         provider.return_value.chat_stream = stream
         executor.return_value.execute = AsyncMock(side_effect=execute)
-        events = decode([line async for line in gen.stream_ollama_response(
-            "Prüfe den Ablauf.", user_id=1, session_id=42, user_message_id=5,
+        events = []
+        async for line in gen.stream_ollama_response(
+            message, user_id=1, session_id=42, user_message_id=5,
             session_lock=env.mock_lock,
-        )])
+        ):
+            [event] = decode([line])
+            events.append(event)
+            if trace is not None:
+                if event["type"] == "content":
+                    trace.append(("text", event["text"]))
+                elif event["type"] == "agent_steps":
+                    trace.append(("step", event["items"][-1]["status"]))
     assert [e["type"] for e in events if e["type"] in ("done", "error")] == ["done"]
     assert executor.return_value.execute.await_count == len(rounds) - 1
     saved.assert_called_once()
@@ -167,3 +177,59 @@ def test_matching_lists_keep_the_surrounding_explanation(text):
 def test_no_structured_checklist_means_no_filtering(text):
     turn = RoundText("")
     assert "".join(turn.feed(char, None) for char in text) + turn.finish(None) == text
+
+
+ECHO = (
+    "Antworte in zwei Phasen. Erste Nachricht: Nur „Zeitvergleich.“ als content und im selben Zug "
+    "ein nativer Aufruf von get_current_time für UTC. Zweite Nachricht nach dem Tool: nochmals "
+    "nur „Zeitvergleich.“ ohne weitere Angaben."
+)
+PREFACE = (
+    "First send a brief visible commentary to the user before calling the tool. Write exactly: "
+    "Checking now. Then use get_current_time with timezone UTC and format time. "
+    "Start your final answer with Checking now. and append the time."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [1, 7, 1024])
+@pytest.mark.parametrize("msg,before,after,prefix,suffix", [
+    (ECHO, "", "Zeitvergleich.  \n\nZeitvergleich.", "Zeitvergleich.", ""),
+    (ECHO, "Zeitvergleich.", "Zeitvergleich.", "Zeitvergleich.", ""),
+    (PREFACE, "", "**Checking now.** The current UTC time is **12:04**.",
+     "Checking now.", "\n\nThe current UTC time is **12:04**."),
+    (PREFACE, "Checking now.", "12:04", "Checking now.", "\n\n12:04"),
+    (PREFACE.replace("Checking now.", "Looking up the local time…"), "  ", "12:04",
+     "Looking up the local time…", "\n\n12:04"),
+    ("Sende zuerst eine kurze Fortschrittsmeldung: „Ich prüfe die Ortszeit.“ Danach rufe get_current_time auf.",
+     "", "Ich prüfe die Ortszeit. 12:04", "Ich prüfe die Ortszeit.", "\n\n12:04"),
+])
+async def test_progress_precedes_execution(stream_environment, width, msg, before, after, prefix, suffix):
+    trace = []
+    content, _, requests = await run(
+        stream_environment, [(before, ""), (after, None)], width, message=msg, trace=trace,
+    )
+    running = trace.index(("step", "running"))
+    assert "".join(value for kind, value in trace[:running] if kind == "text") == prefix
+    assert trace[running:running + 3] == [
+        ("step", "running"), ("execute", "get_current_time"), ("step", "done"),
+    ]
+    assert content == prefix + suffix
+    assert requests[1][-2]["content"] == before
+
+
+@pytest.mark.asyncio
+async def test_no_preface_without_matching_call(stream_environment):
+    content, _, _ = await run(stream_environment, [("Keine Abfrage.", None)], message=PREFACE)
+    assert content == "Keine Abfrage."
+    turn = RoundText("", progress=requested_progress(PREFACE))
+    assert turn.before_tool("wikipedia_search") == ""
+    assert not requested_progress(PREFACE.replace("Checking now.", "Done."))
+    assert not requested_progress("Do not " + PREFACE)
+    assert not requested_progress("Write exactly: Checking now. Then use get_current_time.")
+
+
+def test_failed_clock_does_not_duplicate_fragmented_preface():
+    turn = RoundText("Checking now.", progress="Checking now.")
+    raw = "**Checking now.** Lookup failed."
+    assert "".join(turn.feed(c, None) for c in raw) + turn.finish(None) == "\n\nLookup failed."
