@@ -22,6 +22,7 @@ from services.prompt_builder import (
     build_diagram_instructions,
     build_safety_dimensioning_instructions,
     build_no_fabrication_instructions,
+    build_multipart_instructions,
     build_memory_contract_instructions,
     build_task_list_instructions,
     build_factcheck_instructions,
@@ -274,7 +275,9 @@ Formatiere deine Antworten automatisch je nach Inhalt:
 6. KEINE ERFINDUNG VON BEFEHLEN ODER DATEIEN:
 {build_no_fabrication_instructions()}
 
-7. AUFGABEN-CHECKLISTEN BEI MEHRSCHRITTIGEN VORHABEN:
+7. MEHRTEILIGE AUFGABEN:
+{build_multipart_instructions()}
+
 {build_task_list_instructions()}
 
 8. FAKTENCHECK BEI ANTWORTEN MIT QUELLENBEZUG:

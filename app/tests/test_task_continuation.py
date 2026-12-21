@@ -12,6 +12,7 @@ from liara_engine.actions.local_reply import local_reply
 from liara_engine.memory.mood_system import MoodSystem
 from liara_engine.nlp.task_continuation import continuation
 from services.chat_stream import generator_stage as gen
+from services.prompt_builder import build_multipart_instructions
 
 
 PLAN = ("Unser Plan für den Lesetag am Freitag: Raum gebucht, Bücher ausgewählt. "
@@ -21,6 +22,16 @@ HISTORY = [{"role": "user", "content": PLAN}]
 A = "Ich bin traurig 😅, lass uns trotzdem den Plan fertigstellen."
 B = "Mir geht es gut 😅, lass uns den Plan fertigstellen."
 C = "Ich bin traurig, aber bitte geh darauf nicht ein. Lass uns den Plan fertigstellen."
+WORKSHOP = "Nenne für zwei Workshop-Phasen je eine Übung, ihre Dauer und die Materialmenge."
+
+
+def assert_multipart_prompt(prompt):
+    instructions = build_multipart_instructions()
+    assert prompt.count(instructions) == 1
+    assert "wer was tut" in instructions
+    assert "Mengen und Einheiten" in instructions
+    assert "Zeitspanne" in instructions and "Zeitpunkt allein" in instructions
+    assert "Lesetag" not in instructions
 
 
 @pytest.mark.parametrize("start", ["neutral", "playful", "calm"])
@@ -78,7 +89,7 @@ def test_older_text_only_constraint_expires():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message", [A, B, C])
+@pytest.mark.parametrize("message", [A, B, C, A.replace(" 😅", "")])
 async def test_stream_keeps_task_and_disables_tools_for_text_only(stream_environment, message):
     calls = []
 
@@ -95,8 +106,29 @@ async def test_stream_keeps_task_and_disables_tools_for_text_only(stream_environ
     executor.assert_not_called()
     assert messages[-2:] == [*HISTORY, {"role": "user", "content": message}]
     assert messages[0]["content"].endswith(continuation(message, HISTORY).instruction)
+    assert_multipart_prompt(messages[0]["content"])
     assert "".join(e["text"] for e in events if e["type"] == "content") == "Begrüßung und Abschluss"
     assert sum(e["type"] == "done" for e in events) == 1
+
+
+@pytest.mark.asyncio
+async def test_multipart_stream_without_self_report(stream_environment):
+    prompts = []
+
+    async def stream(model, messages, *args, **kwargs):
+        prompts.append(messages[0]["content"])
+        yield "content", "Entwurf"
+
+    with patch.object(gen, "get_linep_provider") as provider:
+        provider.return_value.chat_stream = stream
+        async for _ in gen.stream_ollama_response(
+            WORKSHOP, user_id=1, session_lock=stream_environment.mock_lock
+        ):
+            pass
+    [prompt] = prompts
+    assert_multipart_prompt(prompt)
+    assert "allein erfordern keine Checkliste" in prompt
+    assert "ein einziger persönlicher Satz" not in prompt
 
 
 @pytest.mark.asyncio
@@ -120,3 +152,4 @@ async def test_normal_chat_keeps_plan_in_user_context(store):
     kwargs = model.call_args.kwargs
     assert PLAN in kwargs["context"] and PLAN not in kwargs["custom_system_prompt"]
     assert kwargs["custom_system_prompt"].endswith(continuation(A, HISTORY).instruction)
+    assert_multipart_prompt(kwargs["custom_system_prompt"])

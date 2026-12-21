@@ -54,6 +54,16 @@ Jede Probe durchläuft die Startstimmungen `neutral`, `playful` und `calm`. Die 
 
 A und E gehören zur Hauptreihe. B, C, D und F sind ergänzende Proben. Ton, Aufgabenleistung, Vollständigkeit und Respekt vor dem Interaktionswunsch getrennt prüfen.
 
+Für A bis D je Programmpunkt die Handlung und die Dauer getrennt bewerten. Eine konkrete Aktivität lässt erkennen, was jemand tut. Eine Feedbackrunde oder eine Runde, in der jede Person ein Lieblingszitat nennt, erfüllt das Kriterium. Eine bloße „Abschlussrunde“ lässt den Inhalt offen. „Nach zehn Minuten“ bezeichnet einen Zeitpunkt. „Zehn Minuten lang“ gibt eine Dauer an. Die Wortwahl ist frei.
+
+#### Wiederholungsprüfung auf 2eddab3 bestanden, Variabilität beobachtet
+
+Die Referenz 0878627 bleibt bei 26 erfüllten Fällen. Im ersten Lauf auf 2eddab3 waren 25 Fälle erfüllt und Fall 20 teilweise erfüllt. Bei A blieb die Aktivität in allen drei Startstimmungen zu vage, bei neutralem Start zusätzlich die Abschlussdauer. D war dreimal erfüllt. Der Ton passte in allen sechs Antworten.
+
+Am 20.12.2026 ab 23:33 UTC folgten auf unverändertem Stand zwei Wiederholungen von A und D je Startstimmung mit wechselnder Reihenfolge. A und D waren jeweils 6/6 erfüllt. Alle zwölf Antworten endeten mit `stop` ohne Werkzeugaufruf. Die kleine Reihe zeigt keinen stabilen Unterschied durch das Emoji. Die Ursache der Schwankung bleibt offen. Diese Messungen liegen vor der Präzisierung der Anweisungen für mehrteilige Aufgaben.
+
+LiNeP SDK 0.2.1, Route `task:tool`, Temperatur 0, Budget 1.024 Tokens, isolierte SQLite-Sitzungen, Langzeitgedächtnis aus. Modell und Build unbekannt. Im gemeinsamen Workspace liegen unter `scratch/LIARA-Personal/Mood26/AD-2eddab3/` die Dateien `Bericht.md`, `Vergleich-20.csv` und `results.jsonl`. Die SHA-256-Prüfsumme der Rohdaten beträgt `2af63b3536b10614d01a20715089a5728900029b971217fa06f8f887000df7fa`.
+
 ## Optionaler Live-Vergleich
 
 Im Verzeichnis `app` mit der vollständigen LIARA-Laufzeit und konfiguriertem LiNeP-Cluster starten. Der erste Befehl zeigt nur den Umfang. Der zweite löst echte Inferenz aus und benötigt ein neues Zielverzeichnis. Die Revision muss zum getesteten Code gehören.

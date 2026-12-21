@@ -41,7 +41,11 @@ from services.tool_parser import get_tool_parser
 from services.tool_executor import get_tool_executor
 from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
-from services.prompt_builder import build_temporal_context, build_personality_and_instructions_block, build_diagram_instructions, build_safety_dimensioning_instructions, build_no_fabrication_instructions, build_consent_required_instructions
+from services.prompt_builder import (
+    build_temporal_context, build_personality_and_instructions_block, build_diagram_instructions,
+    build_safety_dimensioning_instructions, build_no_fabrication_instructions,
+    build_multipart_instructions, build_consent_required_instructions,
+)
 from services.chat_persistence import persist_chat_turn
 from services.chat_stream.generator_helpers import OUTPUT_LIMIT_MESSAGE
 from services.chat_stream.lock_guard import reserve_chat_turn
@@ -764,9 +768,15 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             # 7b. Per-User Preferences: Personality-Preset + Individuelle Anweisungen
             user_prefs = get_user_preferences(db, current_user.id)
 
-        personality_instructions_block = build_personality_and_instructions_block(
-            current_user.username, user_prefs["personality"], user_prefs["custom_instructions"]
-        ) + "\n\n" + build_diagram_instructions() + "\n\n" + build_safety_dimensioning_instructions() + "\n\n" + build_no_fabrication_instructions()
+        personality_instructions_block = "\n\n".join((
+            build_personality_and_instructions_block(
+                current_user.username, user_prefs["personality"], user_prefs["custom_instructions"]
+            ),
+            build_diagram_instructions(),
+            build_safety_dimensioning_instructions(),
+            build_no_fabrication_instructions(),
+            build_multipart_instructions(),
+        ))
 
         # 8. Normaler Chat wenn keine Aktion oder Aktion fehlgeschlagen
         from liara_engine.nlp.ollama_client import ask_liara, LIARA_SYSTEM_PROMPT

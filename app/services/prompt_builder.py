@@ -126,6 +126,19 @@ def build_memory_contract_instructions() -> str:
 3. KEINE VORGETÄUSCHTE SPEICHERUNG: Wenn kein `store_memory`-Tool ausgeführt wurde, darfst du lediglich sagen: "Möchtest du, dass ich das dauerhaft speichere?" oder "Ich habe das zur Kenntnis genommen", aber NIEMALS behaupten, dass ein Write in die Datenbank oder ins 4D-Gedächtnis stattgefunden hat."""
 
 
+def build_multipart_instructions() -> str:
+    """Shared content requirements, independent of tools and response format."""
+    return (
+        "Bei mehrteiligen Aufgaben prüfe vor dem Antworten für jeden geforderten Punkt, "
+        "ob er ein konkretes Ergebnis und alle verlangten Angaben enthält. "
+        "Beschreibe bei Aktivitäten, wer was tut. Eine Überschrift allein genügt nicht. "
+        "Ordne Mengen und Einheiten dem jeweiligen Punkt zu. Gib eine verlangte Dauer "
+        "als Zeitspanne an. Ein Zeitpunkt allein genügt dafür nicht. "
+        "Nutze die Angaben im Gespräch und frage nur nach fehlenden, unverzichtbaren Fakten. "
+        "Halte das gewünschte Format ein und gib die Prüfung selbst nicht aus."
+    )
+
+
 def build_task_list_instructions() -> str:
     """
     Tells the model it may open a multi-step answer with a <tasks> checklist block, or (preferred,
@@ -136,22 +149,22 @@ def build_task_list_instructions() -> str:
     system prompt.
     """
     return """WICHTIG - Aufgaben-Checkliste bei mehrschrittigen Anfragen:
-Wenn eine Anfrage aus mehreren klar abgrenzbaren Schritten besteht (z.B. eine Anleitung mit mehreren
-Etappen, eine Frage mit mehreren Teilaufgaben), zeige die Schritte als abhakbare Checkliste - NICHT
-als reine Aufzählung im Fließtext.
+Zeige eine abhakbare Checkliste, wenn sie gewünscht ist oder bei einem längeren Vorhaben
+mehrere Arbeitsschritte nachverfolgt werden sollen. Mehrere Teilfragen oder Ergänzungen
+allein erfordern keine Checkliste. Ist nur Text gewünscht, lass das Checklisten-Tool
+und den <tasks>-Block weg.
 
-Bevorzugt (falls dir Tools zur Verfügung stehen): Rufe das Tool `update_task_checklist` auf, mit der
-vollständigen Schritt-Liste als Markdown-Checkbox-Zeilen. Das ist zuverlässiger als die Tag-Variante
-unten und wird garantiert korrekt als Checkliste im Chat angezeigt.
+Für eine solche Checkliste nutze `update_task_checklist`, falls verfügbar.
+Übergib die vollständige Schritt-Liste als Markdown-Checkbox-Zeilen.
 
-Alternative (falls kein Tool-Calling verfügbar ist): Leite deine Antwort mit einem <tasks>-Block ein:
+Für eine gewünschte Checkliste ohne verfügbares Tool beginne mit einem <tasks>-Block:
 <tasks>
 - [ ] Erster Schritt
 - [ ] Zweiter Schritt
 - [ ] Dritter Schritt
 </tasks>
 
-In beiden Fällen gilt: Bei einer späteren Statuänderung (Schritt erledigt) die VOLLSTÄNDIGE,
+In beiden Fällen gilt: Bei einer späteren Statusänderung (Schritt erledigt) die VOLLSTÄNDIGE,
 aktuelle Liste erneut ausgeben/aufrufen (mit [x] für erledigte Schritte), keine Teil-Updates. Nutze
 das sparsam (höchstens ein paar Mal pro Antwort) und nur bei wirklich mehrschrittigen Anfragen - für
 kurze oder einfache Antworten ist keine Checkliste nötig. Verwechsle das NICHT mit `create_task`

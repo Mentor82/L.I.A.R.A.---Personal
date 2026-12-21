@@ -28,15 +28,16 @@ _TEXT_ONLY = re.compile(r"\b(?:nur als text|nur (?:hier )?im chat|ohne (?:tools|
 _TASK = (
     "Bearbeite nur die noch offenen Punkte des vorhandenen Entwurfs "
     "im gewünschten Umfang und Format. Wenn nur Ergänzungen gefragt sind, liefere nur diese. "
-    "Verwende nur die vorgegebenen Fakten. Formuliere Vorschläge als solche. "
+    "Wenn der Nutzer Ideen oder Schätzungen wünscht, mache konkrete Vorschläge "
+    "und kennzeichne sie als solche. Übernimm Fakten nur aus den Vorgaben. "
     "Erfinde keine Daten, Kontaktdaten, örtlichen Gegebenheiten, Wege oder Ausstattung. "
     "Bei Satzergänzungen pro Punkt genau ein kurzer, einfacher Hauptsatz. "
     "Verwende dafür ausschließlich die vom Nutzer vorgegebenen Informationen. "
     "Bei Ergänzungen zu Einladungen gilt: Sprich die Empfänger mit einer direkten Bitte im Imperativ an. "
     "Baue jeden Satz nur aus Verb, Anrede und genanntem Wunsch auf. "
     "Streiche sämtliche weiteren Aussagen über Leistungen, Infrastruktur und Verfügbarkeit. "
-    "Sind die offenen Punkte im Verlauf benannt, liefere sie sofort ohne Rückfrage. "
-    "Der vollständige Entwurf ist dafür nicht erforderlich. Nur wenn unklar ist, was fehlt, "
+    "Bearbeite die im Verlauf benannten Punkte direkt, sofern alle nötigen Fakten vorliegen. "
+    "Der vollständige Entwurf ist dafür nicht erforderlich. Ist unklar, was fehlt, "
     "frage kurz danach."
 )
 _TONE = (
