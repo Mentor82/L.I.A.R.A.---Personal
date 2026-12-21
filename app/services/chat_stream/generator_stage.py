@@ -247,6 +247,7 @@ async def stream_ollama_response(
 
         supports_tools = use_cluster or await model_supports_tools(model)
         system_prompt = assemble_streaming_system_prompt(
+            clock_message=message,
             username=username,
             personality=personality,
             custom_instructions=custom_instructions,
@@ -465,7 +466,7 @@ async def stream_ollama_response(
                     try:
                         tool_result = await _race_with_lock_lost(
                             tool_executor.execute(tool_call, user_id or 0, session_id=session_id,
-                                                  user_message=message),
+                                                  user_message=message, custom_instructions=custom_instructions),
                             lock_lost_event
                         )
                     except SessionLockLostError:

@@ -261,20 +261,19 @@ class ToolRegistry:
         # 🕐 Current Time/Date
         self.register_tool(ToolDefinition(
             name="get_current_time",
-            description="Gibt aktuelles Datum und Uhrzeit zurück",
+            description="Aktuelle Zeit oder Datum. Beachte die gewünschte Zeitzone und das Ausgabeformat.",
             category=ToolCategory.UTILITY,
             parameters=[
                 ToolParameter(
                     name="timezone",
                     type="string",
-                    description="Zeitzone (optional)",
-                    required=False,
-                    default="Europe/Berlin"
+                    description="IANA-Zeitzone, z. B. Asia/Tokyo oder UTC. Ohne Ortsangabe weglassen.",
+                    required=False
                 ),
                 ToolParameter(
                     name="format",
                     type="string",
-                    description="Ausgabeformat",
+                    description="Nur time (Uhrzeit), date (Datum) oder full (beides). Keine Formatmuster übergeben.",
                     required=False,
                     default="full",
                     enum=["full", "date", "time"]
@@ -439,25 +438,8 @@ class ToolRegistry:
         return {"error": "Not implemented", "tool": "update_task_checklist"}
 
     async def _time_stub(self, **kwargs):
-        """Placeholder für Time"""
-        from datetime import datetime
-        import pytz
-        
-        tz = pytz.timezone(kwargs.get("timezone", "Europe/Berlin"))
-        now = datetime.now(tz)
-        
-        format_type = kwargs.get("format", "full")
-        
-        if format_type == "date":
-            return {"date": now.strftime("%d.%m.%Y")}
-        elif format_type == "time":
-            return {"time": now.strftime("%H:%M:%S")}
-        else:
-            return {
-                "datetime": now.isoformat(),
-                "formatted": now.strftime("%A, %d. %B %Y, %H:%M:%S Uhr"),
-                "timezone": str(tz)
-            }
+        from services.clock_request import read_clock
+        return read_clock(kwargs)
 
 
 # Singleton instance

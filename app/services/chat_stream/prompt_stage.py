@@ -16,8 +16,8 @@ from services.location_service import get_location_service
 from services.web_search_service import get_web_search_service
 from services.web_safety import get_risk_analyzer
 from services.tool_executor import get_tool_executor
+from services.clock_request import temporal_prompt
 from services.prompt_builder import (
-    build_temporal_context,
     build_personality_and_instructions_block,
     build_diagram_instructions,
     build_safety_dimensioning_instructions,
@@ -232,7 +232,8 @@ def assemble_streaming_system_prompt(
     web_search_data: Optional[Dict],
     user_id: Optional[int],
     session_id: Optional[int],
-    vision_context: Optional[str] = None
+    vision_context: Optional[str] = None,
+    clock_message: str = "",
 ) -> str:
     """Combines all instruction blocks into the complete system prompt."""
     prompt = f"""Du bist Liara, eine warmherzige Digitalbegleiterin.
@@ -243,7 +244,7 @@ Deine Art zu kommunizieren:
 - Leicht verspielt
 - Ruhig und stabilisierend
 
-Aktuelle Zeit: {build_temporal_context()}
+{temporal_prompt(clock_message, supports_tools)}
 
 {build_personality_and_instructions_block(username, personality, custom_instructions)}
 

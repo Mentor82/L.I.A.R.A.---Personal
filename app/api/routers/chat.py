@@ -42,8 +42,9 @@ from services.tool_parser import get_tool_parser
 from services.tool_executor import get_tool_executor
 from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
+from services.clock_request import temporal_prompt
 from services.prompt_builder import (
-    build_temporal_context, build_personality_and_instructions_block, build_diagram_instructions,
+    build_personality_and_instructions_block, build_diagram_instructions,
     build_safety_dimensioning_instructions, build_no_fabrication_instructions,
     build_multipart_instructions, build_consent_required_instructions, build_request_scope_instructions,
 )
@@ -146,7 +147,7 @@ Ich unterstütze dich gerne bei deinen Aufgaben und Fragen!"""
 
 
 async def _execute_tool_call_if_needed(
-    response_text: str, user_id: int, user_message: str, offered: frozenset[str]
+    response_text: str, user_id: int, user_message: str, offered: frozenset[str], custom_instructions=None
 ) -> tuple[str, Optional[Dict]]:
     """
     Prüft ob Response einen Tool-Call enthält und führt ihn aus.
@@ -163,7 +164,8 @@ async def _execute_tool_call_if_needed(
     # Führe Tool aus - ToolExecutor verwaltet seine eigenen, kurzlebigen
     # DB-Sessions selbst (issue #13 item 6), braucht keine von hier.
     tool_executor = get_tool_executor()
-    tool_result = await tool_executor.execute(tool_call, user_id, user_message=user_message)
+    tool_result = await tool_executor.execute(tool_call, user_id, user_message=user_message,
+                                              custom_instructions=custom_instructions)
     
     return "", tool_result
 
@@ -216,8 +218,7 @@ def _format_tool_result_for_llm(tool_result: Dict) -> str:
         return f"Standort: {city}, {country}"
     
     elif tool_name == "get_current_time":
-        formatted = result_data.get("formatted", "")
-        return f"Aktuelle Zeit: {formatted}"
+        return f"Aktuelle Zeit: {result_data.get('formatted', '')} ({result_data.get('timezone', '')})"
     
     # Fallback: JSON dump
     import json
@@ -752,8 +753,6 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         # 5. Personalisiertes System Prompt basierend auf User
         personalized_context = _get_personalized_context(current_user)
 
-        # 6. Aktuelle Zeit/Datum für Kontext
-        temporal_context = f"\n\nAktuelle Zeit: {build_temporal_context()}"
 
         # 7. Lade globalen System Prompt aus Config (falls vorhanden)
         with get_db_context() as db:
@@ -780,6 +779,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         followup = continuation(request.message, history)
         review = reply_review(request.message, interaction_type, followup)
         no_tools = review is not None or (followup is not None and followup.text_only)
+        temporal_context = "\n\n" + temporal_prompt(request.message, not no_tools)
         offered = frozenset() if no_tools else frozenset(
             tool.name for tool in get_tool_registry().list_tools()
             if tool.name not in CHAT_DELEGATION_EXCLUDED_TOOLS
@@ -877,7 +877,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         tool_result = None
         if not no_tools:
             response_text, tool_result = await _execute_tool_call_if_needed(
-                response_text, current_user.id, request.message, offered
+                response_text, current_user.id, request.message, offered, user_prefs["custom_instructions"]
             )
         
         # The second pass is terminal. Do not offer the same XML protocol again.

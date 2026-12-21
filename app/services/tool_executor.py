@@ -15,6 +15,7 @@ from liara_engine.actions.local_reply import local_reply
 from liara_engine.actions.note_intent import note_details, note_intent
 from services.tool_registry import get_tool_registry, ToolDefinition
 from services.tool_parser import ToolCall
+from services.clock_request import canonical_format, clock_parameters, read_clock
 from services.web_search_service import get_web_search_service
 from services.location_service import get_location_service
 from services.search_tools import SearchToolsMixin
@@ -55,6 +56,7 @@ class ToolExecutor(SearchToolsMixin):
         session_id: Optional[int] = None,
         *,
         user_message: Optional[str] = None,
+        custom_instructions: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Führt Tool-Call aus
@@ -145,7 +147,14 @@ class ToolExecutor(SearchToolsMixin):
             logger.info("Executing tool '%s' for user_id=%s, session_id=%s with params: %s", tool_call.tool_name, user_id, session_id, tool_call.parameters)
 
             start = time.monotonic()
-            result = await self._execute_tool(tool_def, tool_call.parameters, user_id, session_id)
+            params = tool_call.parameters
+            if tool_def.name == "get_current_time" and user_message:
+                params = clock_parameters(params, user_message, custom_instructions or "")
+                if "timezone" not in params and user_id:
+                    location = await asyncio.to_thread(self._get_user_location, user_id)
+                    if location and location.get("consent_given") and location.get("timezone"):
+                        params["timezone"] = location["timezone"]
+            result = await self._execute_tool(tool_def, params, user_id, session_id)
             elapsed_ms = int((time.monotonic() - start) * 1000)
 
             # Normalize inner-error-as-outer-success (issue #14): several
@@ -461,40 +470,8 @@ class ToolExecutor(SearchToolsMixin):
         return await run_delegated_code_task(params.get("task", ""), user_id, session_id)
 
     async def _execute_current_time(self, params: Dict[str, Any]) -> Dict:
-        """Gibt aktuelle Zeit zurück"""
-        from datetime import datetime
-        import pytz
-        
-        timezone = params.get("timezone", "Europe/Berlin")
-        format_type = params.get("format", "full")
-        
-        try:
-            tz = pytz.timezone(timezone)
-            now = datetime.now(tz)
-            
-            result = {
-                "timestamp": now.isoformat(),
-                "timezone": timezone
-            }
-            
-            if format_type == "date":
-                result["formatted"] = now.strftime("%d.%m.%Y")
-            elif format_type == "time":
-                result["formatted"] = now.strftime("%H:%M:%S")
-            else:
-                result["formatted"] = now.strftime("%A, %d. %B %Y, %H:%M:%S Uhr")
-                result["date"] = now.strftime("%d.%m.%Y")
-                result["time"] = now.strftime("%H:%M:%S")
-                result["weekday"] = now.strftime("%A")
-            
-            return result
-            
-        except pytz.UnknownTimeZoneError:
-            return {
-                "error": f"Unknown timezone: {timezone}",
-                "available_timezones": pytz.common_timezones[:10]
-            }
-    
+        return read_clock(params)
+
     def _validate_parameters(
         self,
         tool_call: ToolCall,
@@ -537,6 +514,9 @@ class ToolExecutor(SearchToolsMixin):
             elif expected_type == "boolean" and not isinstance(param_value, bool):
                 return f"Parameter {param_name} must be a boolean"
             
+            # Resolve known clock aliases only. Other tools retain strict enum checks.
+            if tool_def.name == "get_current_time" and param_name == "format":
+                param_value = canonical_format(param_value)
             # Enum check
             if param_def.enum and param_value not in param_def.enum:
                 return f"Parameter {param_name} must be one of: {param_def.enum}"
