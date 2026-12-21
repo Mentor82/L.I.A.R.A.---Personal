@@ -58,3 +58,36 @@ def test_model_list_is_task_only_even_when_cluster_unavailable(info):
     local.assert_not_called()
     assert result["models"]
     assert all(m["name"].startswith("task:") for m in result["models"])
+
+
+def test_liara_v2_model_list_intersects_capabilities_without_changing_status():
+    from api.routers.chat import get_models
+
+    allowed = ["task:" + name for name in
+               "tool fast json code reason translate judge private summarize".split()]
+    excluded = ["task:clef-decision", "task:vision", "task:embed", "task:embed-bge",
+                "task:ac1-cloud", "task:future", "task:tool-x", "clef:cloud"]
+    info = {"available": True, "tasks": excluded + allowed + allowed}
+    with patch("services.cluster_info.cluster_configured", return_value=True), \
+         patch("services.cluster_info.get_cluster_info", return_value=info):
+        result = get_models(current_user=Mock())
+        assert [m["name"] for m in result["models"]] == allowed
+        assert result["total_models"] == 9
+        assert info["tasks"] == excluded + allowed + allowed
+        info["tasks"] = excluded + ["task:private"]
+        assert [m["name"] for m in get_models(current_user=Mock())["models"]] == ["task:private"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["task:clef-decision", "task:embed", "task:fast ", "clef:cloud"])
+async def test_invalid_cluster_selection_rejected_before_chat_side_effects(model):
+    from fastapi import HTTPException
+    from api.routers import chat, chat_streaming
+
+    for module, endpoint, schema in (
+        (chat, chat.chat_with_liara, chat.ChatRequest),
+        (chat_streaming, chat_streaming.stream_chat, chat_streaming.StreamChatRequest),
+    ):
+        with patch.object(module, "cluster_configured", return_value=True), pytest.raises(HTTPException) as error:
+            await endpoint(schema(message="Hallo", model=model), current_user=Mock(), db=Mock())
+        assert error.value.status_code == 400

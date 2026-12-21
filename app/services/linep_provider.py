@@ -38,7 +38,7 @@ path).
 Cluster trunk mode (Personal#29 B1): with LINEP_TRUNK_HOST set, every call
 goes to linepd on the cluster instead of the local linep-server - lease on the
 control port, SL1-signed SESSION_BIND, signed frames (see services/linep_trunk.py).
-Model ids may then be concrete models or "task:<name>"; linepd picks runtime
+Personal's trunk accepts only approved chat tasks. linepd picks runtime
 and node. There is no fallback to the local linep-server from inside this
 class: if the trunk is down, health() is false and chat_streaming falls back
 to Ollama-HTTP, as before.
@@ -55,6 +55,7 @@ from functools import lru_cache
 from typing import AsyncIterator, Optional
 
 from core.config import settings
+from services.cluster_info import CHAT_TASKS
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +145,10 @@ class LinepChatProvider:
     @property
     def trunk_mode(self) -> bool:
         return bool(self._control_port and self._key_file)
+
+    def _check_chat_model(self, model: str) -> None:
+        if self.trunk_mode and model not in CHAT_TASKS:
+            raise LinepUnavailableError("Model not allowed for Personal cluster chat")
 
     def _connect_sync(self, timeout: float):
         """Connected client, bound to a lease + SL1 session in trunk mode.
@@ -305,6 +310,7 @@ class LinepChatProvider:
         raise rather than returning a partial answer. Use asyncio.to_thread in async callers.
         """
 
+        self._check_chat_model(model)
         _client_cls, EventType, RuntimeProfile, RequestEnvelope, StreamIdentity = _import_linep()
         request = RequestEnvelope(
             stream=StreamIdentity(
@@ -382,6 +388,7 @@ class LinepChatProvider:
         back to this coroutine via an asyncio.Queue fed through
         call_soon_threadsafe, same bridge pattern as the mw-dresden original.
         """
+        self._check_chat_model(model)
         _client_cls, EventType, RuntimeProfile, RequestEnvelope, StreamIdentity = _import_linep()
 
         request = RequestEnvelope(

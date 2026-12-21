@@ -57,7 +57,7 @@ from services.chat_stream.lock_guard import reserve_chat_turn
 from services.chat_stream.persistence_stage import DuplicateTurn, persist_local_turn
 from services.hailo_rpi5_client import get_rpi5_client, RPi5Status
 from services.accelerators import hailo_enabled
-from services.cluster_info import cluster_configured
+from services.cluster_info import CHAT_TASKS, cluster_configured
 
 # === Hailo-8L Backend Router Integration ===
 from services.backend_router import get_backend_router, BackendRouter, BackendType
@@ -235,11 +235,10 @@ def get_models(current_user: User = Depends(require_active_user)):
     Nutzt fallback auf static models.json, wenn Ollama offline ist.
     """
     # Personal's cluster identity permits tasks only, including during outages.
-    from services.cluster_info import cluster_configured, get_cluster_info
+    from services.cluster_info import chat_tasks, cluster_configured, get_cluster_info
     if cluster_configured():
         cluster = get_cluster_info() or {}
-        tasks = [t for t in cluster.get("tasks", []) if t.startswith("task:")]
-        tasks = tasks or ["task:tool", "task:fast"]
+        tasks = chat_tasks(cluster)
         return {
             "source": "cluster-tasks" if cluster.get("available") else "cluster-task-fallback",
             "models": [{"name": t, "recommended": t == "task:tool",
@@ -507,6 +506,8 @@ async def chat_with_liara(
     current_user: User = Depends(require_active_user),
     db: Session = Depends(get_db)
 ):
+    if cluster_configured() and request.model and request.model not in CHAT_TASKS:
+        raise HTTPException(status_code=400, detail="Dieses Modell ist im Cluster-Chat nicht freigegeben.")
     with reserve_chat_turn(request, current_user.id, db):
         return await _chat_with_liara(request, current_user, db)
 

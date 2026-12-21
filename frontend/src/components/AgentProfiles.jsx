@@ -1,25 +1,21 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import './SystemConfig.css';
 import './AgentProfiles.css';
+
+const authHeaders = () => ({
+  'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
+});
 
 function AgentProfiles() {
   const [profiles, setProfiles] = useState([]);
   const [drafts, setDrafts] = useState({});
   const [models, setModels] = useState([]);
+  const [clusterModels, setClusterModels] = useState(null);
   const [loading, setLoading] = useState(true);
   const [savingId, setSavingId] = useState(null);
   const [message, setMessage] = useState(null);
 
-  useEffect(() => {
-    fetchProfiles();
-    fetchModels();
-  }, []);
-
-  const authHeaders = () => ({
-    'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
-  });
-
-  const fetchProfiles = async () => {
+  const fetchProfiles = useCallback(async () => {
     try {
       const response = await fetch('/api/admin/agent-profiles', {
         headers: authHeaders()
@@ -44,9 +40,9 @@ function AgentProfiles() {
       setMessage({ type: 'error', text: 'Fehler beim Laden der Agenten-Profile.' });
       setLoading(false);
     }
-  };
+  }, []);
 
-  const fetchModels = async () => {
+  const fetchModels = useCallback(async () => {
     try {
       const response = await fetch('/api/chat/models', {
         headers: authHeaders()
@@ -54,10 +50,16 @@ function AgentProfiles() {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       setModels(data.models || []);
+      setClusterModels(data.source?.startsWith('cluster-') ?? false);
     } catch (error) {
       console.error('Failed to fetch models:', error);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    fetchProfiles();
+    fetchModels();
+  }, [fetchProfiles, fetchModels]);
 
   const updateDraft = (agentId, field, value) => {
     setDrafts(prev => ({
@@ -210,8 +212,10 @@ function AgentProfiles() {
                     onChange={(e) => updateDraft(profile.id, 'default_model', e.target.value)}
                     className="config-input"
                   >
-                    {!models.find(m => m.name === draft.default_model) && draft.default_model && (
-                      <option value={draft.default_model}>{draft.default_model}</option>
+                    {!models.some(m => m.name === draft.default_model) && draft.default_model && (
+                      <option value={draft.default_model} disabled={clusterModels !== false}>
+                        {clusterModels === false ? draft.default_model : 'Gespeichertes Modell nicht verfügbar'}
+                      </option>
                     )}
                     {models.map(model => (
                       <option key={model.name} value={model.name}>

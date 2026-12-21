@@ -1,17 +1,26 @@
 // Persist task choices only; legacy model IDs cannot be used by Personal's key.
 export const DEFAULT_CHAT_TASK = 'task:tool';
+// Personal liara-v2, matching services.cluster_info.CHAT_TASKS (OS #242).
+const CHAT_TASKS = new Set([
+  'task:tool', 'task:fast', 'task:json', 'task:code', 'task:reason',
+  'task:translate', 'task:judge', 'task:private', 'task:summarize',
+]);
 export const FALLBACK_CHAT_TASKS = [
   { name: DEFAULT_CHAT_TASK, recommended: true, speed: 'Werkzeuge & Chat' },
   { name: 'task:fast', recommended: false, speed: 'Schnell' },
 ];
 
 export function normalizeChatTask(value) {
-  return typeof value === 'string' && /^task:[a-zA-Z0-9_-]+$/.test(value)
-    ? value : DEFAULT_CHAT_TASK;
+  return CHAT_TASKS.has(value) ? value : DEFAULT_CHAT_TASK;
 }
 
 export function chatTaskOptions(models) {
-  const tasks = (models || []).filter(m => normalizeChatTask(m.name) === m.name);
+  const seen = new Set();
+  const tasks = (Array.isArray(models) ? models : []).filter(m => {
+    if (!CHAT_TASKS.has(m?.name) || seen.has(m.name)) return false;
+    seen.add(m.name);
+    return true;
+  });
   return tasks.length ? tasks : FALLBACK_CHAT_TASKS;
 }
 

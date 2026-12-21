@@ -45,7 +45,7 @@ from services.neo4j_service import get_neo4j_service
 from services.ollama_capabilities import get_model_num_predict
 from services.redis_service import get_redis_service
 from services.thinking_splitter import ThinkingSplitter
-from services.cluster_info import cluster_configured
+from services.cluster_info import CHAT_TASKS, cluster_configured
 from services.linep_provider import get_linep_provider, LinepOutputLimitError, LinepUnavailableError
 from services.user_preferences_service import get_user_preferences
 
@@ -129,6 +129,8 @@ async def stream_chat(
     db: Session = Depends(get_db)
 ):
     """🌊 Streaming Chat mit Server-Sent Events + 4D Memory + Tool Integration."""
+    if cluster_configured() and request.model and request.model not in CHAT_TASKS:
+        raise HTTPException(status_code=400, detail="Dieses Modell ist im Cluster-Chat nicht freigegeben.")
     if should_log_for_user(current_user.username):
         mlogger.log_request_start(
             user_id=current_user.id,

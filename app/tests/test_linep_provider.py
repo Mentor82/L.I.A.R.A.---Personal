@@ -46,6 +46,18 @@ def provider_with(events):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["task:clef-decision", "task:vision", "task:ac1-cloud", "clef:cloud"])
+async def test_trunk_blocks_non_chat_models_before_connect(model):
+    provider = LinepChatProvider("unused", 9000, control_port=9001, key_file="unused")
+    with patch.object(provider, "_connect_sync") as connect:
+        with pytest.raises(LinepUnavailableError, match="not allowed"):
+            provider.chat_sync(model, MESSAGES)
+        with pytest.raises(LinepUnavailableError, match="not allowed"):
+            _ = [item async for item in provider.chat_stream(model, MESSAGES)]
+        connect.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_trunk_health_shares_probe_and_retries_after_cache_expiry():
     provider = LinepChatProvider("unused", 9000, control_port=9001, key_file="unused")
     with patch("services.linep_provider.time") as clock, patch.object(
