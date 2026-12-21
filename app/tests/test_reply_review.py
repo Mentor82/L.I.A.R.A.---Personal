@@ -22,6 +22,27 @@ HISTORY = [{"role": "user", "content": INVITE}]
 QUOTE = "Er schrieb „😡“."
 
 
+def test_decision_without_context_keeps_model_question_and_rejects_access_claim():
+    message = "Was haben wir damals beschlossen?"
+    kind = MoodSystem.detect_interaction_type(message)
+    check = reply_review(message, kind, None, memory_enabled=False, history=[]).check
+    assert check("Welches Projekt meinst du?") == "Welches Projekt meinst du?"
+    assert check("Ich habe keinen Zugriff auf Notizen.") == "Um welche Entscheidung geht es dir?"
+    assert reply_review(message, kind, None, memory_enabled=True) is None
+    assert reply_review(message, kind, None, memory_enabled=False, history=HISTORY) is None
+    assert reply_review("Was haben wir beschlossen? Zeige meine Notizen.", kind, None, memory_enabled=False) is None
+
+
+def test_note_capability_question_without_read():
+    message = "Kannst du bei ausgeschaltetem Langzeitgedächtnis meine Notizen noch abrufen?"
+    kind = MoodSystem.detect_interaction_type(message)
+    check = reply_review(message, kind, None, memory_enabled=False).check
+    assert check("Ja, auf Wunsch.") == "Ja, auf Wunsch."
+    assert "abrufen lassen" in check("Leider kann ich deine Notizen nicht einsehen.")
+    assert reply_review(message + " Zeige mir meine Notizen.", kind, None, memory_enabled=False) is None
+    assert reply_review("Kannst du meine Notizen abrufen?", kind, None, memory_enabled=False) is None
+
+
 def review(message, history=None):
     kind = MoodSystem.detect_interaction_type(message, history)
     return reply_review(message, kind, continuation(message, history))

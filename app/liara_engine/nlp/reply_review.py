@@ -113,7 +113,58 @@ def _check_invitation(answer: str, *, source: str) -> str:
     return "\n".join(kept) or clarify
 
 
-def reply_review(message, interaction, followup) -> ReplyReview | None:
+_DECISION = re.compile(
+    r"was (?:hatten|haben) wir (?:damals |zuletzt |früher |nochmal |noch mal )?"
+    r"(?:beschlossen|vereinbart|entschieden|abgemacht)[?!.… ]*"
+)
+
+
+_NOTE_ACCESS = re.compile(
+    r"(?:kannst du|hast du|ist|bleibt) [^?!.;]{0,180}\?"
+    r"(?: (?:bitte )?(?:nur (?:erklären|ein satz)(?:, )?)?"
+    r"(?:nichts (?:aufrufen|abrufen|anzeigen)|keine notizen abrufen|nicht abrufen)?[.!]?)?"
+)
+
+
+def _asks_about_note_access(text: str) -> bool:
+    return bool(
+        _NOTE_ACCESS.fullmatch(text)
+        and "gedächtnis" in text and "notiz" in text
+        and re.search(r"ausgeschaltet|deaktiviert|abgeschaltet|ohne|\baus\b", text)
+        and re.search(r"zugriff|zugreifen|abrufen|einsehen|lesen|verfügbar", text)
+        and not re.search(r"\b(?:und|oder|welche|zeige?|lies|suche?|liste|titel|inhalt)\b", text)
+    )
+
+
+def _check_note_access(answer: str) -> str:
+    if re.search(r"\b(?:nein|leider|kein\w* zugriff|unmöglich|gesperrt|"
+                 r"nicht (?:mehr |direkt )?(?:einsehen|abrufen|lesen|zugreifen|möglich|verfügbar))\b",
+                 answer, re.I):
+        return "Auch bei ausgeschaltetem Langzeitgedächtnis kannst du deine Notizen im Chat abrufen lassen."
+    return answer
+
+
+def _check_clarification(answer: str) -> str:
+    # Keep a genuine clarification, but don't publish speculative capability claims.
+    if re.search(r"notiz|zugriff|zugreifen|gedächtnis|nachschauen|durchsuch", answer, re.I):
+        return "Um welche Entscheidung geht es dir?"
+    return answer
+
+
+def reply_review(message, interaction, followup, *, memory_enabled=None, history=None) -> ReplyReview | None:
+    text = " ".join(message.casefold().split())
+    if memory_enabled is False and not followup and _asks_about_note_access(text):
+        return ReplyReview(
+            "Die Antwort lautet ja. Erkläre kurz, dass eigene Notizen auf Wunsch auch bei "
+            "ausgeschaltetem Langzeitgedächtnis abrufbar bleiben. Rufe jetzt keine Daten ab.",
+            _check_note_access,
+        )
+    if memory_enabled is False and not history and not followup and _DECISION.fullmatch(text):
+        return ReplyReview(
+            "Das Thema der Entscheidung fehlt. Stelle genau eine kurze Frage nach dem Thema. "
+            "Keine Einleitung, keine Erklärung und keine Werkzeuge.",
+            _check_clarification,
+        )
     if needs_reply_check(message, interaction):
         return ReplyReview("", partial(checked_reply, interaction))
     quote = _REPORT.fullmatch(message.strip())

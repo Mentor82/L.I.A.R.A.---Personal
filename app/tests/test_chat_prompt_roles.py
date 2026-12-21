@@ -62,6 +62,8 @@ async def test_authenticated_message_prompt(store, saved):
     assert LEGACY not in system
     assert "Langzeitgedächtnis ist ausgeschaltet" in system
     assert "Versprich keine spätere Gedächtnissuche" in system
+    assert "Die Notizfunktion bleibt davon unabhängig" in system
+    assert "ohne Daten abzurufen" in system
 
 
 def test_guest_message_uses_system_role():
@@ -84,4 +86,6 @@ def test_stream_separates_sign_in_from_memory(enabled):
         )
     assert "angemeldeten Person" in prompt
     assert ("Langzeitgedächtnis ist ausgeschaltet" in prompt) == (not enabled)
+    assert ("Die Notizfunktion bleibt davon unabhängig" in prompt) == (not enabled)
+    assert ("Erwähne dabei weder Notizen noch Zugriffsrechte" in prompt) == (not enabled)
     assert ("AKTIVER MERKVORGANG" in prompt) == enabled

@@ -152,9 +152,14 @@ def build_request_scope_instructions(memory_enabled=None) -> str:
     if memory_enabled is False:
         instructions += (
             "\nKontostatus: angemeldet. Das automatische Langzeitgedächtnis ist ausgeschaltet. "
-            "Es wurde keine automatische Gedächtnissuche ausgeführt. Verwende den sichtbaren "
-            "Chatverlauf. Bei unklarem Bezug genügt eine kurze Rückfrage nach Thema oder Zeitraum, "
-            "ohne Aussagen über gespeicherte Inhalte oder eine Suche."
+            "Die Notizfunktion bleibt davon unabhängig. Auf ausdrücklichen Wunsch können "
+            "eigene Notizen mit den dafür freigegebenen Werkzeugen abgerufen werden. "
+            "Leite aus der Gedächtniseinstellung keine Zugriffsbeschränkung für Notizen ab. "
+            "Bei Fragen zur Funktion erkläre diesen Unterschied ohne Daten abzurufen. "
+            "Nutze den sichtbaren Chatverlauf und bestätigte Werkzeugergebnisse. "
+            "Fehlt der Bezug zu einer früheren Entscheidung, antworte ausschließlich mit "
+            "einer kurzen Rückfrage, etwa „Um welches Thema ging es damals?“ "
+            "Erwähne dabei weder Notizen noch Zugriffsrechte oder Gedächtnis."
         )
     return instructions
 

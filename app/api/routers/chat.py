@@ -772,7 +772,10 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
 
         # Tool-aware System-Prompt abrufen
         followup = continuation(request.message, history)
-        review = reply_review(request.message, interaction_type, followup)
+        review = reply_review(
+            request.message, interaction_type, followup, history=history,
+            memory_enabled=user_prefs.get("memory_enabled") if not (request.attachments or request.context) else None,
+        )
         no_tools = review is not None or (followup is not None and followup.text_only)
         temporal_context = "\n\n" + temporal_prompt(request.message, not no_tools)
         offered = frozenset() if no_tools else frozenset(

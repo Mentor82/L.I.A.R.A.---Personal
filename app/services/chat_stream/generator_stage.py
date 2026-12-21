@@ -314,7 +314,9 @@ async def stream_ollama_response(
         followup = continuation(message, conversation_history)
         if followup:
             system_prompt += f"\n\nFür diese Antwort gilt: {followup.instruction}"
-        review = None if images or action_result or web_search_data else reply_review(message, interaction_type, followup)
+        review = None if images or action_result or web_search_data else reply_review(
+            message, interaction_type, followup, memory_enabled=memory_enabled, history=conversation_history,
+        )
         if review and review.instruction:
             system_prompt += f"\n\n{review.instruction}"
 
