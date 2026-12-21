@@ -137,7 +137,7 @@ def web_search_events(web_search_intent, web_search_type, web_search_data, web_s
 
 OUTPUT_LIMIT_MESSAGE = (
     "Die Antwort wurde am Ausgabelimit abgeschnitten. Bitte prüfe bereits ausgeführte Aktionen "
-    "und frage bei Bedarf nach einer kurzen Fortsetzung."
+    "und schreibe zur Fortsetzung ohne weitere Aktionen „Setze deine Antwort fort“."
 )
 
 

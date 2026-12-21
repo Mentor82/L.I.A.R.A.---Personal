@@ -1,6 +1,8 @@
 """Render tool rounds once without changing the model's conversation history."""
 import re
 
+from services.answer_quality import AnswerQuality
+
 # Delay only a possible checklist in the first round. A tool event may arrive
 # after the model has already sent the corresponding Markdown.
 _CHECKBOX_START = re.compile(r"(?m)^[ \t]*[-*+][ \t]*(?:\[|$)")
@@ -97,14 +99,17 @@ def _join_round(previous: str, current: str, *, final: bool) -> str | None:
 class RoundText:
     """Keep the original turn for tool history and emit only displayable deltas."""
 
-    def __init__(self, previous: str):
+    def __init__(self, previous: str, quality: AnswerQuality | None = None):
         self.previous = previous
+        self.quality = quality
         self.raw = ""
         self.sent = 0
         self.buffering = False
 
     def feed(self, part: str, tasks: list[dict] | None) -> str:
         self.raw += part
+        if self.quality and self.quality.hold(self.raw):
+            return ""
         if self.buffering or tasks:
             self.buffering = True
             return ""
@@ -125,8 +130,9 @@ class RoundText:
         self.sent = end
         return delta
 
-    def finish(self, tasks: list[dict] | None) -> str:
-        pending = self.raw[self.sent:]
+    def finish(self, tasks: list[dict] | None, *, terminal=True) -> str:
+        checked = self.quality.finish(self.raw) if terminal and self.quality else self.raw
+        pending = checked[self.sent:]
         if not pending:
             return ""
         if tasks:

@@ -57,6 +57,7 @@ from services.chat_stream.generator_helpers import (
 )
 from services.chat_stream.response_blocks import ResponseBlocks, ResponseState
 from services.chat_stream.round_text import RoundText
+from services.answer_quality import AnswerQuality
 from services.chat_stream.request_stage import chat_tools, ollama_payload, prepare_context
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,8 @@ async def stream_ollama_response(
 
     full_response_text = ""
     response_state = ResponseState()
+    quality = AnswerQuality(message)
+    round_text = None
     total_prompt_tokens = 0
     total_eval_tokens = 0
     persisted_attempted = False
@@ -352,10 +355,10 @@ async def stream_ollama_response(
 
             # LiNeP raises on missing COMPLETED. Ollama requires explicit done.
             completed = transport == "linep"
-            round_text = RoundText(full_response_text)
+            round_text = RoundText(full_response_text, quality)
             turn_tool_calls = []
             blocks = ResponseBlocks(
-                response_state, record_content, user_id, session_id,
+                response_state, record_content, user_id, None if no_tools else session_id,
                 linep_calls=turn_tool_calls if transport == "linep" and iteration_tools else None,
             )
 
@@ -418,8 +421,7 @@ async def stream_ollama_response(
                                         return
                                     if chunk.get("done", False):
                                         if chunk.get("done_reason") in ("length", "max_tokens"):
-                                            yield _answer_error("length")
-                                            return
+                                            raise LinepOutputLimitError("Ollama output limit")
                                         completed = True
                                         if chunk.get("prompt_eval_count"):
                                             total_prompt_tokens = chunk.get("prompt_eval_count", 0)
@@ -483,6 +485,7 @@ async def stream_ollama_response(
                     for event in tool_result_events(tool_name, tool_result, session_id):
                         yield event
                     inner_result = tool_result.get("result") or {}
+                    quality.observe(tool_name, tool_result)
                     if tool_result.get("success") and inner_result.get("type") == "tasks":
                         if event := response_state.update_tasks(inner_result.get("items", [])):
                             yield event
@@ -494,7 +497,7 @@ async def stream_ollama_response(
                         tool_message["tool_call_id"] = tc["id"]
                     messages.append(tool_message)
 
-                if event := publish(round_text.finish(response_state.tasks)):
+                if event := publish(round_text.finish(response_state.tasks, terminal=False)):
                     yield event
                 continue
 
@@ -561,6 +564,12 @@ async def stream_ollama_response(
         yield _answer_error("invalid_tool_call")
 
     except LinepOutputLimitError:
+        # Keep visible text awaiting format checks, never unfinished control blocks.
+        if round_text and not review:
+            async for event in blocks.flush(interrupted=True):
+                yield event
+            if event := publish(round_text.finish(response_state.tasks, terminal=False)):
+                yield event
         yield _answer_error("length")
     except LinepUnavailableError as e:
         logger.error(f"LiNeP transport failed mid-stream: {e}")

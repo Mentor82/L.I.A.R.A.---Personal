@@ -129,6 +129,12 @@ def build_memory_contract_instructions() -> str:
 def build_request_scope_instructions() -> str:
     """Keep the current request distinct from context and tool availability."""
     return (
+        "Antworte auf einfache Fragen direkt und knapp. Erkläre ausführlich, wenn die Aufgabe "
+        "oder der Nutzer es verlangt. Halte gewünschte Formate und Längen ein. Nutze bereits "
+        "genannte Angaben. Frage nur nach fehlenden Informationen, die das Ergebnis oder die "
+        "Berechtigung wesentlich ändern. Lass pauschale Anschlussfragen weg. "
+        "Prüfe Zahlen, Einheiten, Zeiten und Status am passenden Werkzeugergebnis. Melde Erfolg "
+        "nur bei bestätigter Ausführung. Wiederhole keinen bereits ausgegebenen Text. "
         "Richte die Antwort an der letzten Nachricht aus. Prüfe, worauf und auf wen "
         "sie sich bezieht. Frühere Vorschläge und Emojis sind keine Aufträge. "
         "Bei Löschungen und anderen schwer rückgängig zu machenden Änderungen gilt: "

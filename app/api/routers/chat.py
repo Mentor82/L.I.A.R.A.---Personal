@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 from liara_engine.memory.mood_system import MoodSystem
 from liara_engine.nlp.reply_review import reply_review
-from liara_engine.nlp.task_continuation import continuation
+from liara_engine.nlp.task_continuation import continuation, is_text_resume
 from services.linep_provider import LinepOutputLimitError
 from services.chat_model_info import (
     estimate_ram_needed,
@@ -43,6 +43,7 @@ from services.tool_executor import get_tool_executor
 from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
 from services.clock_request import temporal_prompt
+from services.answer_quality import AnswerQuality
 from services.prompt_builder import (
     build_personality_and_instructions_block, build_diagram_instructions,
     build_safety_dimensioning_instructions, build_no_fabrication_instructions,
@@ -539,8 +540,9 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             )
         direct = local_reply(request.message, history=history)
         detector = get_intent_detector()
-        intent = None if direct else detector.detect(request.message)
-        if not direct and detector.is_image_request(request.message, intent):
+        skip_actions = direct or is_text_resume(request.message)
+        intent = None if skip_actions else detector.detect(request.message)
+        if not skip_actions and detector.is_image_request(request.message, intent):
             image_service = get_image_generation_service()
             
             if not image_service.is_enabled():
@@ -754,7 +756,6 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         personalized_context = _get_personalized_context(current_user)
 
 
-        # 7. Lade globalen System Prompt aus Config (falls vorhanden)
         with get_db_context() as db:
             config_service = get_config_service(db)
             global_system_prompt = config_service.get_system_prompt()
@@ -873,15 +874,15 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             backend_fallback = False
         # === END BACKEND ROUTING ===
         
-        # Prüfe auf Tool-Call und führe aus
+        quality = AnswerQuality(request.message)
         tool_result = None
         if not no_tools:
             response_text, tool_result = await _execute_tool_call_if_needed(
                 response_text, current_user.id, request.message, offered, user_prefs["custom_instructions"]
             )
         
-        # The second pass is terminal. Do not offer the same XML protocol again.
         if tool_result:
+            quality.observe(tool_result.get("tool"), tool_result)
             final_prompt = combined_prompt.replace(tool_system_prompt, "") + (
                 "\n\nDer Werkzeugschritt ist beendet. Nutze das Ergebnis als Daten und beantworte "
                 "die ursprüngliche Frage direkt. Keine weiteren Aufrufe oder XML-Blöcke."
@@ -897,8 +898,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 else:
                     response_text = "Keine abschließende Antwort erhalten. Bitte prüfe den Werkzeugstatus."
         
-        if review:
-            response_text = review.check(response_text)
+        response_text = review.check(response_text) if review else quality.finish(response_text)
         new_mood = finish_mood(response_text)
         # Mirko Debug Logging
         if should_log_for_user(current_user.username):

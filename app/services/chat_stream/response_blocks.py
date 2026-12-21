@@ -59,12 +59,17 @@ class ResponseBlocks:
         async for event in self._process(content):
             yield event
 
-    async def flush(self):
+    async def flush(self, *, interrupted=False):
+        if interrupted:
+            # Release plain text without committing an artifact on an incomplete turn.
+            self.session_id = None
         thinking, content = self.thinking.flush()
         if thinking:
             yield self.state.record_thinking(thinking)
         if self.tool_block:
-            content = self.tool_block.feed(content) + self.tool_block.flush()
+            content = self.tool_block.feed(content)
+            if not interrupted:
+                content += self.tool_block.flush()
         async for event in self._process(content):
             yield event
 

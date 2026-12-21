@@ -59,7 +59,29 @@ class Continuation:
     invitation_source: str = ""
 
 
+def is_text_resume(message: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:bitte )?(?:(?:setz|setze|führe) (?:bitte )?(?:deine |die )?"
+        r"(?:(?:letzte|abgebrochene|vorherige) )?antwort (?:bitte )?fort|"
+        r"(?:deine |die )?(?:abgebrochene )?antwort (?:bitte )?fortsetzen|"
+        r"(?:kurze )?fortsetzung(?: der antwort)?)(?: bitte)?[.!?]*",
+        " ".join(message.casefold().split()),
+    ))
+
+
 def continuation(message: str, history=None) -> Continuation | None:
+    if is_text_resume(message):
+        if history and history[-1].get("role") == "assistant" and (history[-1].get("content") or "").strip():
+            return Continuation(
+                "Setze nur den Text deiner letzten Antwort ab der letzten sichtbaren Stelle fort. "
+                "Ergänze einen abgebrochenen Satz und nur noch fehlende Punkte. Kein Neustart, "
+                "keine Wiederholung, keine Werkzeuge oder Aktionen. Erfinde keine neuen Ergebnisse.",
+                text_only=True,
+            )
+        return Continuation(
+            "Es fehlt der vorherige Antworttext. Bitte kurz um den letzten sichtbaren Satz. "
+            "Keine Werkzeuge oder Aktionen.", text_only=True,
+        )
     # speaker_text removes negated negative adjectives. Preserve this
     # self-report as a neutral cue without treating it as distress.
     normalized = re.sub(r"\b(mir geht(?: es|['’]?s) (?:gerade |heute )?)nicht (?:so )?schlecht\b",
