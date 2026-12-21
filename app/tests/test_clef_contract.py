@@ -30,8 +30,18 @@ def build_router(root, tmp_path):
     task = tomllib.loads(registry.read_text("utf8"))["tasks"]["clef-decision"]
     assert task["prefer"] == ["clef:cloud"]
     assert task["class"] == "cloud" and task["trust"] == ["node"]
+    assert task["profile"] == "decision"
     (tmp_path / "configs").mkdir()
     shutil.copyfile(registry, tmp_path / "configs/linep.toml")
+    # OS #244 adds six include_str! dependencies to the Rust test build.
+    # Older checkouts have no node fixtures. Never mix snapshots or copy live files.
+    nodes = root / "configs/nodes"
+    if nodes.exists():
+        for vm in ("vm107", "vm108"):
+            dest = tmp_path / "configs/nodes" / vm
+            dest.mkdir(parents=True)
+            for name in ("linep.toml", "linep.v4", "linep.v6"):
+                shutil.copyfile(nodes / vm / name, dest / name)
     node = tmp_path / "src/liara-noded"
     source = root / "src/liara-noded"
     node.mkdir(parents=True)
