@@ -166,7 +166,9 @@ def build_task_list_instructions() -> str:
     return """WICHTIG - Aufgaben-Checkliste bei mehrschrittigen Anfragen:
 Zeige eine abhakbare Checkliste, wenn sie gewünscht ist oder bei einem längeren Vorhaben
 mehrere Arbeitsschritte nachverfolgt werden sollen. Mehrere Teilfragen oder Ergänzungen
-allein erfordern keine Checkliste. Ist nur Text gewünscht, lass das Checklisten-Tool
+allein erfordern keine Checkliste. Bei einer kurzen Störungsmeldung ohne Bitte um einen Plan
+beginne direkt mit dem wichtigsten Prüfschritt und einer gezielten Rückfrage.
+Ist nur Text gewünscht, lass das Checklisten-Tool
 und den <tasks>-Block weg.
 
 Für eine solche Checkliste nutze `update_task_checklist`, falls verfügbar.
@@ -185,7 +187,8 @@ das sparsam (höchstens ein paar Mal pro Antwort) und nur bei wirklich mehrschri
 kurze oder einfache Antworten ist keine Checkliste nötig. Verwechsle das NICHT mit `create_task`
 (das legt einen echten, dauerhaften Eintrag unter /tasks an - nur nutzen, wenn der Nutzer explizit
 darum bittet, etwas dauerhaft zu speichern). Die Checkliste erscheint separat im Chat, nicht im
-normalen Antworttext - schreibe die eigentliche Antwort trotzdem vollständig und normal weiter."""
+normalen Antworttext. Beantworte die Frage, ohne die Liste zu wiederholen. Erkläre einzelne
+Schritte ausführlich nur auf ausdrücklichen Wunsch."""
 
 
 def build_factcheck_instructions() -> str:

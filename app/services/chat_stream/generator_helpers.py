@@ -15,6 +15,24 @@ from services.workspace_artifact_splitter import parse_workspace_artifact
 from services.workspace_artifacts import save_artifact
 
 
+_CHECKLIST_VISIBLE = (
+    "Die Checkliste ist bereits im Chat sichtbar. Wiederhole sie weder als Text oder Tabelle "
+    "noch als unveränderten Tool-Aufruf. Antworte in zwei bis vier kurzen Sätzen mit dem "
+    "wichtigsten nächsten Schritt und bei Bedarf einer gezielten Rückfrage. "
+    "Nur bei ausdrücklich gewünschter Ausarbeitung gehe weiter ins Detail."
+)
+
+
+def note_visible_checklist(messages: List[Dict]) -> None:
+    """Guide the next generation once, preserving tool results and message roles."""
+    for index, message in enumerate(messages):
+        if message.get("role") == "system":
+            content = message.get("content") or ""
+            if not content.endswith(_CHECKLIST_VISIBLE):
+                messages[index] = {**message, "content": content + "\n\n" + _CHECKLIST_VISIBLE}
+            return
+
+
 def _resolve_symbol(name: str, fallback):
     mod = sys.modules.get("api.routers.chat_streaming")
     if mod and hasattr(mod, name):

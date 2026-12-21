@@ -42,20 +42,41 @@ _LOGISTICS = re.compile(
     re.I,
 )
 _REQUEST = re.compile(
-    r"^(?:(?:bitte\s+)?(?:kommt|fahrt|reist|nutzt|bringt|meldet|gebt|sagt|teilt|"
+    r"^(?:(?:bitte\s+)?(?:komm|kommt|fahrt|reist|nutzt|bringt|meldet|gib|gebt|sagt|teilt|"
     r"bestätigt|denkt|schreibt|sendet)|wir (?:bitten|freuen uns))\b", re.I,
 )
 _UNCERTAIN = re.compile(r"\b(?:kein\w*|nicht|ohne|unklar|unbekannt|unbestätigt)\b|\?", re.I)
+_MODE = r"(?:per|mit (?:dem|der)) (?P<mode>Rad|Fahrrad|Bus|Bahn|Zug|Auto)"
+_ARRIVAL = re.compile(
+    r"Die Anreise(?: (?:zum|zur) (?P<destination>\w+))? "
+    rf"(?:(?P<can>kann)|lässt sich) (?:bequem )?{_MODE} (?(can)erfolgen|erledigen)", re.I,
+)
+
+
+def _supported_arrival(clause: str, confirmed: list[str]) -> bool:
+    """Only keep a standalone travel clause with details from the invitation."""
+    match = _ARRIVAL.fullmatch(clause.rstrip(".!"))
+    if not match:
+        return False
+    travel = rf"\banreise\b.*?\b{_MODE}\b"
+    modes = {m["mode"].casefold() for line in confirmed for m in re.finditer(travel, line, re.I)}
+    destination = match["destination"]
+    return match["mode"].casefold() in modes and (
+        not destination or any(re.search(rf"\b{destination}\b", line, re.I) for line in confirmed)
+    )
 
 
 def _check_invitation(answer: str, *, source: str) -> str:
     """Keep complete requests, dropping unsupported logistics in extra clauses."""
     if not answer or not answer.strip():
         return answer
+    confirmed = [
+        sentence for sentence in re.split(r"(?<=[.!?])\s+|\n+", source)
+        if not _UNCERTAIN.search(sentence)
+    ]
     known = {
         word.casefold()
-        for sentence in re.split(r"(?<=[.!?])\s+|\n+", source)
-        if not _UNCERTAIN.search(sentence)
+        for sentence in confirmed
         for word in _LOGISTICS.findall(sentence)
     }
 
@@ -65,6 +86,7 @@ def _check_invitation(answer: str, *, source: str) -> str:
     if not unsupported(answer):
         return answer
     kept = []
+    has_arrival = False
     clarify = "Welche Angaben zur Anreise und zur Ausstattung sind für die Einladung bestätigt?"
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer.strip()):
         if not unsupported(sentence):
@@ -79,10 +101,14 @@ def _check_invitation(answer: str, *, source: str) -> str:
             elif _REQUEST.match(part) or not re.search(r"\b(?:gibt|stehen|sind|ist|steht|erfolgt)\b", part, re.I):
                 return clarify
         if remaining:
-            if not _REQUEST.match(remaining[0]):
+            if _supported_arrival(remaining[0], confirmed):
+                has_arrival = True
+            elif not _REQUEST.match(remaining[0]):
                 return clarify
+            if not re.search(r"\bbequem\b", source, re.I):
+                remaining[0] = re.sub(r"\bbequem ", "", remaining[0], flags=re.I)
             kept.append(", ".join(remaining).rstrip(".") + ".")
-    if not any(_REQUEST.match(line) for line in kept):
+    if not has_arrival and not any(_REQUEST.match(line) for line in kept):
         return clarify
     return "\n".join(kept) or clarify
 

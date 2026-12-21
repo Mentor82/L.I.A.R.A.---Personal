@@ -51,7 +51,7 @@ from services.chat_stream.persistence_stage import (
 from services.chat_persistence import persist_assistant_message
 from services.chat_stream.generator_helpers import (
     _resolve_symbol,
-    calculate_usage_stats,
+    calculate_usage_stats, note_visible_checklist,
     web_search_events, _answer_error, tool_result_events,
 )
 from services.chat_stream.response_blocks import ResponseBlocks, ResponseState
@@ -483,6 +483,8 @@ async def stream_ollama_response(
                     inner_result = tool_result.get("result") or {}
                     if tool_result.get("success") and inner_result.get("type") == "tasks":
                         response_state.tasks = inner_result.get("items", [])
+                        if response_state.tasks:
+                            note_visible_checklist(messages)
                         yield f"data: {json.dumps({'type': 'tasks', 'items': response_state.tasks})}\n\n"
 
                     tool_message = {"role": "tool", "content": json.dumps(tool_result)}

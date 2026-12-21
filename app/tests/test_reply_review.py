@@ -76,6 +76,35 @@ def test_unconfirmed_claims_do_not_remove_requested_details(reply):
     assert answer.casefold().splitlines() == ["bitte kommt per rad.", "gebt bis mittwoch bescheid."]
 
 
+@pytest.mark.parametrize("arrival", [
+    "Die Anreise zum Garten lässt sich bequem mit dem Rad erledigen; dafür stehen sichere Abstellplätze bereit.",
+    "Die Anreise zum Garten kann bequem per Rad erfolgen, dafür stehen ausreichend Fahrradstellplätze bereit.",
+    "Bitte kommt bequem mit dem Rad zum Garten; ein Fahrradständer steht am Eingang bereit.",
+])
+def test_invitation_keeps_both_sentences_after_removing_facilities(arrival):
+    history = [{"role": "user", "content": "Wir feiern im Garten. " + INVITE}]
+    tone = "Ich sehe, dass du dich erschöpft fühlst."
+    reply = "Bitte gib uns bis Mittwoch Bescheid, ob du kommst."
+    result = review(DRAFT, history).check(f"{tone}\n\n{arrival} {reply}")
+    travel = arrival.split(";")[0].split(",")[0].replace("bequem ", "")
+    assert result.splitlines() == [tone, travel + ".", reply]
+
+
+@pytest.mark.parametrize("fragment", [
+    "Die Anreise kann per Bus erfolgen", "Die Anreise zum Bahnhof kann per Rad erfolgen",
+    "Die Anreise per Rad", "Die Anreise kann per Rad",
+])
+def test_unconfirmed_or_incomplete_travel_is_not_salvaged(fragment):
+    raw = fragment + ", es gibt Stellplätze. Bitte gib bis Mittwoch Bescheid."
+    assert review(DRAFT, HISTORY).check(raw).startswith("Welche Angaben")
+
+
+def test_other_transport_and_deadline():
+    history = [{"role": "user", "content": INVITE.replace("Rad", "Bahn").replace("Mittwoch", "Montag")}]
+    raw = "Die Anreise kann mit der Bahn erfolgen, es gibt Parkplätze. Bitte gib bis Montag Bescheid."
+    assert review(DRAFT, history).check(raw) == "Die Anreise kann mit der Bahn erfolgen.\nBitte gib bis Montag Bescheid."
+
+
 def test_known_information_creative_tasks_and_scope():
     source = INVITE + " Es gibt sichere Abstellmöglichkeiten."
     answer = "Bitte kommt per Rad. Es gibt sichere Abstellmöglichkeiten."
@@ -93,6 +122,8 @@ def test_known_information_creative_tasks_and_scope():
     ("Du spinnst 😂", LOSS, "Haha, es fehlen Daten! Was liegt dir am Herzen? 😅", "intakte Sicherung"),
     (DRAFT, HISTORY, "Bitte kommt per Rad; es gibt sichere Abstellmöglichkeiten. "
                      "Gebt bis Mittwoch Bescheid.", "Mittwoch"),
+    (DRAFT, HISTORY, "Die Anreise kann per Rad erfolgen, es gibt Stellplätze. "
+                     "Bitte gib bis Mittwoch Bescheid.", "per Rad erfolgen.\nBitte gib bis Mittwoch"),
     (QUOTE, [], "Ich merke, dass das Emoji bei dir etwas Aufregung auslöst.", "einordnen"),
 ])
 async def test_checked_text_is_sent_once_and_persisted(store, stream_environment, message, history, raw, expected):

@@ -71,6 +71,47 @@ async def test_authenticated_structured_tool_roundtrip_sse(stream_environment):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["visible", "blocked", "empty", "length", "updated"])
+async def test_checklist_followup_guidance_and_token_limit(stream_environment, state):
+    requests = []
+    count = 2 if state == "updated" else 1
+    items = [] if state == "empty" else [{"text": "Status prüfen", "done": False}]
+    result = {"success": state != "blocked", "result": {"type": "tasks", "items": items}}
+
+    async def stream(model, messages, max_tokens, temperature, tools=None):
+        requests.append((deepcopy(messages), max_tokens))
+        if len(requests) <= count:
+            yield "tool_call", json.dumps({"id": str(len(requests)), "function": {
+                "name": "update_task_checklist", "arguments": {"markdown": "- [ ] Status prüfen"}}})
+        elif state == "length":
+            raise LinepOutputLimitError("limit")
+        else:
+            yield "content", "Ist der Server erreichbar?"
+
+    execute = AsyncMock(return_value=result)
+    with patch("services.chat_stream.generator_stage.get_linep_provider") as provider, \
+         patch("services.chat_stream.generator_stage.get_tool_executor") as executor:
+        provider.return_value.chat_stream = stream
+        executor.return_value.execute = execute
+        events = decode([line async for line in stream_ollama_response(
+            "Super! 🤦🏻‍♂️ Der Server ist wieder ausgefallen.", user_id=1,
+            session_lock=stream_environment.mock_lock)])
+
+    assert len(requests) == count + 1 and execute.await_count == count
+    marker = "Die Checkliste ist bereits im Chat sichtbar"
+    assert marker not in requests[0][0][0]["content"]
+    assert len({limit for _, limit in requests}) == 1
+    for messages, _ in requests[1:]:
+        assert messages[0]["role"] == "system"
+        assert messages[0]["content"].count(marker) == int(state not in ("blocked", "empty"))
+        assert json.loads(messages[-1]["content"]) == result
+    assert sum(e["type"] == "tasks" for e in events) == (0 if state == "blocked" else count)
+    assert sum(e["type"] == "done" for e in events) == int(state != "length")
+    if state == "length":
+        assert events[-1]["error"]["error_type"] == "length"
+
+
+@pytest.mark.asyncio
 async def test_authenticated_cluster_failure_is_error_without_done(stream_environment):
     async def stream(*args, **kwargs):
         yield "content", "Teilantwort"
