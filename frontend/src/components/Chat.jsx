@@ -2,11 +2,12 @@ import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { chatAPI, moodAPI } from '../services/api';
 import { chatArchiveAPI } from '../services/chatArchiveService';
-import { getChatSessions, createChatSession, getSessionMessages, deleteChatSession, updateMessageTaskItem } from '../services/chatService';
-import { replyUpdate } from '../utils/streamReply';
+import { getChatSessions, createChatSession, getSessionMessages, deleteChatSession } from '../services/chatService';
+import { replyTarget, replyUpdate, syncInterruptedReply } from '../utils/streamReply';
 import { streamChatSSE } from '../services/sseClient';
 import WebSearchResults from './WebSearchResults';
-import MarkdownMessage from './MarkdownMessage';
+import { useConversation, useReadingPosition } from './chat/useConversation';
+import { Answer, Checklist, MessageActions, JumpToEnd, HistoryFilter, SessionButtons } from './chat/ChatControls';
 import { moodLabel } from '../utils/moodLabels';
 import { SentimentBadge } from './SentimentIndicator';
 import { MemoryIndicator, MemoryBadge } from './MemoryIndicator';
@@ -47,7 +48,6 @@ function ThinkingBlock({ thinking, isAnswering }) {
 }
 
 import {
-  TaskListBlock,
   AgentStepsBlock,
   WebSourcesBlock,
   ImageResultsBlock,
@@ -60,20 +60,11 @@ import {
 import { generateChatTitle, buildFullMessageText } from './chat/chatText';
 import { analyzeSentimentDebounced } from '../services/sentimentService';
 
-function Chat() {
-  const [message, setMessage] = useState('');
-  const [chatSessions, setChatSessions] = useState(() => {
-    try {
-      const saved = localStorage.getItem('liara_chat_sessions');
-      return saved ? JSON.parse(saved) : [{ id: Date.now(), title: 'Neue Konversation', messages: [], timestamp: new Date().toISOString() }];
-    } catch {
-      return [{ id: Date.now(), title: 'Neue Konversation', messages: [], timestamp: new Date().toISOString() }];
-    }
-  });
-  const [activeSessionId, setActiveSessionId] = useState(() => {
-    const saved = localStorage.getItem('liara_active_session');
-    return saved ? parseInt(saved) : chatSessions[0]?.id;
-  });
+function Chat({ user }) {
+  const [chatSessions, setChatSessions] = useState([]);
+  const [activeSessionId, setActiveSessionId] = useState(null);
+  const { message, setMessage, beginSend, history, handleTaskToggle, forget } =
+    useConversation(user.id, activeSessionId, chatSessions, setChatSessions);
   const [historySidebarOpen, setHistorySidebarOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   // Separate from `loading`: `loading` only covers the gap before the FIRST
@@ -130,7 +121,7 @@ function Chat() {
   const [hailoTask, setHailoTask] = useState('detect');       // hailo task: detect|pose|segment
   const [hailoModel, setHailoModel] = useState('yolov8n');    // hailo model selection
   const [hailoConfidence, setHailoConfidence] = useState(0.5); // hailo confidence (detect only)
-  const messagesEndRef = useRef(null);
+  const textareaRef = useRef(null);
   const abortControllerRef = useRef(null);
   const fileInputRef = useRef(null);
   const isSendingRef = useRef(false);  // Atomarer Flag gegen Race Conditions
@@ -146,20 +137,7 @@ function Chat() {
   const activeSession = chatSessions.find(s => s.id === activeSessionId) || chatSessions[0];
   const messages = activeSession?.messages || [];
 
-  // Auto-scroll zu neuester Nachricht
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
-
-  useEffect(() => {
-    scrollToBottom();
-    try {
-      localStorage.setItem('liara_chat_sessions', JSON.stringify(chatSessions));
-      localStorage.setItem('liara_active_session', activeSessionId.toString());
-    } catch (error) {
-      console.error('Error saving chat sessions:', error);
-    }
-  }, [chatSessions, activeSessionId]);
+  const scroll = useReadingPosition(activeSessionId, messages);
 
   // Polls (not a single timeout) so a late-arriving event within the
   // request's own lifetime clears `stalled` again via the touch in the SSE
@@ -284,27 +262,14 @@ function Chat() {
               const messages = await getSessionMessages(activeId);
               if (sessionActionTakenRef.current) return;
               setChatSessions(prev => prev.map(s =>
-                s.id === activeId ? { ...s, messages } : s
+                s.id === activeId && !s.messages.length ? { ...s, messages } : s
               ));
             } catch (error) {
               console.error('Failed to load active session messages:', error);
             }
           }
         } else {
-          // The DB is the source of truth. An empty result here must
-          // replace whatever local/localStorage state we started with -
-          // otherwise a browser previously used by a different account
-          // keeps showing that account's cached sessions indefinitely,
-          // since nothing else would ever clear them for an account
-          // that genuinely has zero sessions of its own.
-          //
-          // This must be a real DB session, not a client-only Date.now()
-          // id: the chat/vision/hailo-vision endpoints persist server-side
-          // using this session_id, and silently skip persistence (only
-          // logged, never surfaced) when the id doesn't exist in
-          // chat_sessions - so a fake local id would let a user's very
-          // first conversation look fine in the UI while never actually
-          // being persisted.
+          // Only a server-issued ID can safely receive a turn.
           const dbSession = await createChatSession('Neue Konversation');
           if (sessionActionTakenRef.current) return;
           const freshSession = { id: dbSession.id, title: dbSession.title, messages: [], timestamp: dbSession.created_at };
@@ -312,15 +277,17 @@ function Chat() {
           setActiveSessionId(freshSession.id);
         }
       } catch (error) {
-        console.error('Failed to load sessions from DB, using localStorage:', error);
-        // Keep localStorage sessions as fallback
+        setErrorMessage('Chats konnten nicht geladen werden. Bitte erneut laden.');
+        console.error(error);
       }
     };
     
     loadSessions();
   }, []);
 
-  const handleStop = () => {
+  const handleStop = (event) => {
+    // Aborting can restore the draft and render Submit before click dispatch ends.
+    event.preventDefault();
     console.log('[Chat] Stop button pressed - aborting request');
     
     if (abortControllerRef.current) {
@@ -334,19 +301,6 @@ function Chat() {
     setIsSending(false);
     setSearchIntent(null);
     
-    // Add system message about stopped request
-    setChatSessions(prev => prev.map(session => 
-      session.id === activeSessionId 
-        ? { 
-            ...session, 
-            messages: [...session.messages, {
-              role: 'system',
-              content: '⚠️ Anfrage wurde abgebrochen.',
-              timestamp: new Date().toISOString()
-            }]
-          }
-        : session
-    ));
   };
 
   const handleArchiveToWorkspace = async () => {
@@ -380,12 +334,13 @@ function Chat() {
     }
   };
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const handleSubmit = async (e, override) => {
+    e?.preventDefault();
+    if (!activeSessionId || generating || loading) return;
     
     const currentImageBase64 = selectedImageBase64;
     const currentImagePreview = imagePreview;
-    const trimmedMessage = message.trim() || (currentImageBase64 ? 'Beschreibe dieses Bild und erkläre die Details.' : '');
+    const trimmedMessage = (override ?? message).trim() || (currentImageBase64 ? 'Beschreibe dieses Bild und erkläre die Details.' : '');
     if (!trimmedMessage) return;
 
     // Reset image preview state
@@ -444,7 +399,8 @@ function Chat() {
     setSearchIntent(null);
     setMemoryContext(null);  // Reset memory context
     setLiveSentiment(null);  // Reset live sentiment
-    setMessage('');
+    const finishDraft = override ? null : beginSend();
+    scroll.follow();
 
     // Create NEW abort controller for THIS request
     abortControllerRef.current = new AbortController();
@@ -466,8 +422,6 @@ function Chat() {
       riskScore: null
     };
 
-    let messageAdded = false;
-
     const updateAssistantMessage = (patch) => {
       setLoading(false);
       liaraMessage = { ...liaraMessage, ...patch };
@@ -482,6 +436,7 @@ function Chat() {
         message: trimmedMessage,
         model: modelToUse,
         session_id: activeSessionId,
+        ...(override ? replyTarget(messages.at(-1)) : {}),
         images: currentImageBase64 ? [currentImageBase64] : undefined
       }, {
         signal: requestAbortController.signal,
@@ -491,8 +446,9 @@ function Chat() {
         },
         onEvent: async (parsed) => {
           if (parsed.type === 'metadata') {
+            if (parsed.resumed_reply) setChatSessions(syncInterruptedReply(activeSessionId, parsed.resumed_reply));
             if (parsed.mood) setCurrentMood(parsed.mood);
-            updateAssistantMessage({ model: parsed.model, mood: parsed.mood });
+            updateAssistantMessage({ model: parsed.model, mood: parsed.mood, promptId: parsed.user_message_id });
             if (parsed.context_tokens != null && parsed.context_limit != null) {
               setContextInfo({ tokens: parsed.context_tokens, limit: parsed.context_limit });
             }
@@ -513,63 +469,36 @@ function Chat() {
             });
           } else if (parsed.type === 'thinking') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               thinking: (liaraMessage.thinking || '') + (parsed.text || '')
             });
           } else if (parsed.type === 'tasks') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ tasks: parsed.items });
           } else if (parsed.type === 'agent_steps') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ agentSteps: parsed.items });
           } else if (parsed.type === 'web_sources') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ webSources: parsed.items });
           } else if (parsed.type === 'image_results') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ imageResults: parsed.items });
           } else if (parsed.type === 'factcheck') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ factcheck: parsed.items });
           } else if (parsed.type === 'workspace_proposal') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               workspaceProposals: [...(liaraMessage.workspaceProposals || []), parsed]
             });
           } else if (parsed.type === 'workspace_artifact') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               workspaceArtifacts: [...(liaraMessage.workspaceArtifacts || []), parsed]
             });
           } else if (parsed.type === 'content') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               content: liaraMessage.content + (parsed.text || '')
             });
@@ -598,29 +527,14 @@ function Chat() {
         }
       });
 
+      if (requestAbortController.signal.aborted) updateAssistantMessage({ failure: 'Anfrage abgebrochen.' });
     } catch (error) {
-      if (error.name === 'AbortError') {
-        console.log('[Chat] Request aborted by user');
-        console.log(`[FRONTEND_LOG] ${timestamp} - REQUEST_ABORTED`);
-        return;
-      }
-      
-      console.error('[Chat] Error:', error);
-      console.log(`[FRONTEND_LOG] ${timestamp} - REQUEST_ERROR - ${error.message}`);
-      setErrorMessage(error.message || 'Fehler bei der Kommunikation mit Liara');
-      setChatSessions(prev => prev.map(session => 
-        session.id === activeSessionId 
-          ? { 
-              ...session, 
-              messages: [...session.messages, { 
-                role: 'error', 
-                content: error.message || 'Fehler bei der Kommunikation mit Liara. Ist das Backend erreichbar?',
-                timestamp: new Date().toISOString()
-              }]
-            }
-          : session
-      ));
+      updateAssistantMessage({
+        failure: error.name === 'AbortError' ? 'Anfrage abgebrochen.' :
+          error.message || 'Fehler bei der Kommunikation mit Liara'
+      });
     } finally {
+      finishDraft?.(liaraMessage.persisted ?? !liaraMessage.failure);
       console.log(`[FRONTEND_LOG] ${timestamp} - REQUEST_COMPLETE - Cleanup started`);
       setLoading(false);
       setGenerating(false);
@@ -637,7 +551,7 @@ function Chat() {
   };
 
   const handleKeyPress = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       // Trigger form submit event (verhindert doppelte Ausführung)
       e.target.form.requestSubmit();
@@ -670,13 +584,18 @@ function Chat() {
       // Delete from database
       await deleteChatSession(sessionIdToDelete);
 
+      forget(sessionIdToDelete);
+      if (activeSessionId !== sessionIdToDelete) {
+        setChatSessions(prev => prev.filter(s => s.id !== sessionIdToDelete));
+        return;
+      }
       // Remove from local state
       setChatSessions(prev => prev.filter(s => s.id !== sessionIdToDelete));
 
       // Switch to another session or create new one
       if (chatSessions.length > 1) {
         const remaining = chatSessions.filter(s => s.id !== sessionIdToDelete);
-        setActiveSessionId(remaining[0].id);
+        await switchSession(remaining[0].id);
       } else {
         // Create new session
         await createNewChat();
@@ -699,6 +618,7 @@ function Chat() {
   };
 
   const createNewChat = async () => {
+    removeImage();
     sessionActionTakenRef.current = true;
     const title = `Chat ${chatSessions.length + 1}`;
 
@@ -715,75 +635,29 @@ function Chat() {
       setChatSessions(prev => [newSession, ...prev]);
       setActiveSessionId(newSession.id);
     } catch (error) {
-      console.error('Failed to create session in DB, using local only:', error);
-      // Fallback: Create local-only session
-      const newSession = { 
-        id: Date.now(), 
-        title, 
-        messages: [], 
-        timestamp: new Date().toISOString() 
-      };
-      setChatSessions(prev => [newSession, ...prev]);
-      setActiveSessionId(newSession.id);
+      console.error(error);
+      setErrorMessage('Chat konnte nicht erstellt werden.');
     }
   };
 
   const switchSession = async (sessionId) => {
     sessionActionTakenRef.current = true;
+    removeImage();
     setActiveSessionId(sessionId);
     setContextInfo(null);
     setHistorySidebarOpen(false);
-    
+
     // Load messages for this session if not already loaded
     const session = chatSessions.find(s => s.id === sessionId);
     if (session && (!session.messages || session.messages.length === 0)) {
       try {
         const messages = await getSessionMessages(sessionId);
         setChatSessions(prev => prev.map(s => 
-          s.id === sessionId ? { ...s, messages } : s
+          s.id === sessionId && !s.messages.length ? { ...s, messages } : s
         ));
       } catch (error) {
         console.error('Failed to load messages:', error);
       }
-    }
-  };
-
-  // Toggles one <tasks> checklist item's done-state on a persisted assistant
-  // message and saves it, so the check survives navigating away and back
-  // (previously the checklist was display-only and lived only in this
-  // session's React state). Optimistic local update first, since the
-  // model's own initial done/undone marks already showed as unresponsive
-  // input before this - a round-trip-before-feedback toggle would feel the
-  // same way.
-  const handleTaskToggle = async (messageId, itemId, done) => {
-    setChatSessions(prev => prev.map(session => {
-      if (session.id !== activeSessionId) return session;
-      return {
-        ...session,
-        messages: session.messages.map(m =>
-          m.id === messageId && m.tasks
-            ? { ...m, tasks: m.tasks.map(t => (t.id === itemId ? { ...t, done } : t)) }
-            : m
-        )
-      };
-    }));
-
-    try {
-      await updateMessageTaskItem(messageId, itemId, done);
-    } catch (error) {
-      console.error('Failed to save task toggle:', error);
-      // Revert on failure - the server never saw the change.
-      setChatSessions(prev => prev.map(session => {
-        if (session.id !== activeSessionId) return session;
-        return {
-          ...session,
-          messages: session.messages.map(m =>
-            m.id === messageId && m.tasks
-              ? { ...m, tasks: m.tasks.map(t => (t.id === itemId ? { ...t, done: !done } : t)) }
-              : m
-          )
-        };
-      }));
     }
   };
 
@@ -992,8 +866,9 @@ function Chat() {
             ➕
           </button>
         </div>
+        <HistoryFilter history={history} />
         <div className="history-list">
-          {chatSessions.map(session => {
+          {history.visible.map(session => {
             const hasMessages = session.messageCount > 0 || (session.messages && session.messages.length > 0);
             const messageCount = session.messageCount || session.messages?.length || 0;
             
@@ -1001,7 +876,7 @@ function Chat() {
               <div 
                 key={session.id}
                 className={`history-item ${session.id === activeSessionId ? 'active' : ''}`}
-                onClick={() => switchSession(session.id)}
+                onClick={() => { scroll.find(session.id, history.query); switchSession(session.id); }}
               >
                 <div className="history-item-header">
                   <div className="history-item-title">{session.title}</div>
@@ -1015,6 +890,7 @@ function Chat() {
                   </span>
                 </div>
                 
+                <SessionButtons history={history} id={session.id} />
                 {hasMessages ? (
                   <>
                     {session.lastMessage && (
@@ -1111,7 +987,7 @@ function Chat() {
         </div>
       )}
 
-      <div className="chat-messages">
+      <div className="chat-messages" {...scroll.feedProps}>
         {messages.length === 0 && (
           <div className="chat-empty">
             <div className="empty-icon">💬</div>
@@ -1129,7 +1005,7 @@ function Chat() {
         )}
 
         {messages.map((msg, index) => (
-          <div key={index} className={`message-bubble message-${msg.role}`}>
+          <div key={activeSessionId + ':' + index} data-turn={index} className={`message-bubble message-${msg.role}`}>
             <div className="bubble-avatar">
               {msg.role === 'user' ? '👤' : msg.role === 'assistant' ? (
                 <img src={liaraLogo} alt="LIARA" className="bubble-avatar-logo" />
@@ -1236,18 +1112,12 @@ function Chat() {
                 <WorkspaceArtifactsBlock artifacts={msg.workspaceArtifacts} />
               )}
               {msg.role === 'assistant' && (
-                <TaskListBlock
-                  tasks={msg.tasks}
-                  onToggle={
-                    typeof msg.id === 'number'
-                      ? (itemId, done) => handleTaskToggle(msg.id, itemId, done)
-                      : undefined
-                  }
-                />
+                <Checklist msg={msg} toggle={handleTaskToggle} />
               )}
               {!msg.actionResult?.success && (
                 <div className="bubble-text">
-                  <MarkdownMessage content={msg.content} sessionId={activeSessionId} />
+                  <Answer content={msg.content} sessionId={activeSessionId}
+                    collapse={msg.role === 'assistant' && !(generating && index === messages.length - 1)} />
                 </div>
               )}
               {/* Persistent "still working" cue for whichever message is
@@ -1269,6 +1139,9 @@ function Chat() {
                   Ich warte noch, du kannst aber auch abbrechen und es später erneut versuchen.
                 </div>
               )}
+              <MessageActions messages={messages} index={index} sessionId={activeSessionId}
+                draft={message} edit={setMessage} input={textareaRef}
+                busy={generating || loading || !!selectedImage} send={handleSubmit} />
               <ChatBubbleFooter
                 model={msg.role === 'assistant' ? msg.model : null}
                 mood={msg.role === 'assistant' ? msg.mood : null}
@@ -1312,9 +1185,10 @@ function Chat() {
           </div>
         )}
 
-        <div ref={messagesEndRef} />
+
       </div>
 
+      <JumpToEnd scroll={scroll} />
       <form onSubmit={handleSubmit} className="chat-input-form">
         {/* Live-Sentiment-Badge */}
         {liveSentiment && liveSentiment.category !== 'neutral' && (
@@ -1422,20 +1296,20 @@ function Chat() {
             📎
           </button>
 
-          <textarea
+          <textarea ref={textareaRef}
             value={message}
             onChange={e => setMessage(e.target.value)}
             onKeyPress={handleKeyPress}
             onPaste={handlePaste}
             placeholder={selectedImage ? "Beschreibe das Bild oder stelle eine Frage..." : "Schreibe eine Nachricht... (Enter zum Senden, Shift+Enter für neue Zeile, Bild einfügen mit Strg+V)"}
-            disabled={loading}
+            disabled={!activeSessionId || (loading && !generating)}
             className="chat-input"
             rows="1"
           />
 
-          {loading ? (
+          {generating || loading ? (
             <button 
-              type="button"
+              key="stop" type="button"
               onClick={handleStop}
               className="chat-stop"
               title="Anfrage abbrechen"
@@ -1465,8 +1339,8 @@ function Chat() {
             </div>
           ) : (
             <button 
-              type="submit" 
-              disabled={!message.trim()} 
+              key="send" type="submit"
+              disabled={!activeSessionId || !message.trim()}
               className="chat-submit"
               title="Senden"
             >

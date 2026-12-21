@@ -16,3 +16,19 @@ export function replyUpdate(sessionId, streamId, snapshot) {
     return { ...session, messages };
   });
 }
+
+export function replyTarget(message) {
+  return typeof message.id === 'number'
+    ? { reply_to_id: message.id }
+    : { partial_reply: message.content, reply_prompt_id: message.promptId };
+}
+
+// The server checked both the preceding question and the displayed prefix.
+export function syncInterruptedReply(sessionId, reply) {
+  return sessions => sessions.map(session => session.id !== sessionId ? session : {
+    ...session,
+    messages: session.messages.map(m => m.role === 'assistant' && m.promptId === reply.prompt_id
+      ? { ...m, id: reply.id, content: reply.content, persisted: true, failure: null }
+      : m)
+  });
+}

@@ -18,7 +18,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
 from uuid import UUID
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
@@ -51,6 +51,7 @@ from services.user_preferences_service import get_user_preferences
 
 # Modular Chat Stream Stages (Issue #23)
 from services.chat_stream.lock_guard import (
+    ChatStreamResponse,
     reserve_chat_turn,
     SessionLockError,
     SessionLockTimeoutError,
@@ -92,6 +93,9 @@ class StreamChatRequest(BaseModel):
     max_tokens: Optional[int] = 2000
     session_id: Optional[int] = None
     turn_id: Optional[UUID] = None
+    reply_to_id: Optional[int] = None
+    partial_reply: Optional[str] = Field(None, max_length=65536)
+    reply_prompt_id: Optional[int] = None
     images: Optional[List[str]] = None
 
 
@@ -338,7 +342,7 @@ async def stream_chat(
         else:
             session_id = request.session_id
 
-    return StreamingResponse(
+    return ChatStreamResponse(
         _with_sse_keepalive(stream_ollama_response(
             message=request.message,
             model=request.model,
@@ -357,6 +361,9 @@ async def stream_chat(
             personality=user_prefs['personality'],
             custom_instructions=user_prefs['custom_instructions'],
             turn_id=request.turn_id,
+            reply_to_id=request.reply_to_id,
+            partial_reply=request.partial_reply,
+            reply_prompt_id=request.reply_prompt_id,
             memory_enabled=user_prefs['memory_enabled'],
             used_tools=used_tools,
             session_lock=None,

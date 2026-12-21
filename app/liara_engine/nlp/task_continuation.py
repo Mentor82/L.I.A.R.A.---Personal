@@ -59,7 +59,12 @@ class Continuation:
     invitation_source: str = ""
 
 
+VARIANT_REQUEST = "Formuliere deine letzte Antwort als alternative Variante."
+
+
 def is_text_resume(message: str) -> bool:
+    if message.strip() == VARIANT_REQUEST:
+        return True
     return bool(re.fullmatch(
         r"(?:bitte )?(?:(?:setz|setze|führe) (?:bitte )?(?:deine |die )?"
         r"(?:(?:letzte|abgebrochene|vorherige) )?antwort (?:bitte )?fort|"
@@ -72,6 +77,12 @@ def is_text_resume(message: str) -> bool:
 def continuation(message: str, history=None) -> Continuation | None:
     if is_text_resume(message):
         if history and history[-1].get("role") == "assistant" and (history[-1].get("content") or "").strip():
+            if message.strip() == VARIANT_REQUEST:
+                return Continuation(
+                    "Schreibe eine eigenständige alternative Fassung der letzten Antwort. "
+                    "Bewahre Fakten und Ergebnisse. Keine Werkzeuge oder Aktionen ausführen, "
+                    "keine Ausführung behaupten.", text_only=True,
+                )
             return Continuation(
                 "Setze nur den Text deiner letzten Antwort ab der letzten sichtbaren Stelle fort. "
                 "Ergänze einen abgebrochenen Satz und nur noch fehlende Punkte. Kein Neustart, "

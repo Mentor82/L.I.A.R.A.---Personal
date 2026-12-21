@@ -207,6 +207,31 @@ def _build_agent_step_label(tool_name: str, arguments: Dict) -> str:
     return tool_name
 
 
+def matches_latest_reply(db: Session, session_id: int, user_id: int, reply_to_id, partial_reply, reply_prompt_id=None):
+    """Check under the generation lock, before inserting a follow-up turn."""
+    rows = db.execute(text("""
+        SELECT m.id, m.role, m.content, m.model FROM chat_messages m
+        JOIN chat_sessions s ON s.id = m.session_id
+        WHERE m.session_id = :session_id AND s.user_id = :user_id
+        ORDER BY m.timestamp DESC, m.id DESC LIMIT 2
+    """), {"session_id": session_id, "user_id": user_id}).all()
+    if not rows or rows[0].role != "assistant":
+        return None
+    reply = rows[0]
+    if reply_to_id is not None:
+        return reply if reply.id == reply_to_id else None
+    # More tokens can reach the DB than the browser before disconnect.
+    if (len(rows) != 2 or rows[1].role != "user" or rows[1].id != reply_prompt_id
+            or not partial_reply or not partial_reply.strip()):
+        return None
+    stored = (reply.content or "").strip()
+    if stored == partial_reply.strip() or (
+        (reply.model or "").endswith(" (interrupted)") and stored.startswith(partial_reply.strip())
+    ):
+        return reply
+    return None
+
+
 def load_canonical_history(db: Session, session_id: int, *, user_id: int, limit: int = HISTORY_TURNS_LIMIT) -> List[Dict]:
     """Loads previous conversation turns ordered chronologically."""
     history_rows = db.execute(text("""

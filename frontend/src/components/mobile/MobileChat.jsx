@@ -1,3 +1,4 @@
+import { replyTarget, replyUpdate, syncInterruptedReply } from '../../utils/streamReply';
 import { normalizeChatTask, chatTaskOptions, FALLBACK_CHAT_TASKS } from '../../utils/chatTasks';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -6,7 +7,8 @@ import { useViewMode } from '../../contexts/useViewMode';
 import { chatAPI } from '../../services/api';
 import { getChatSessions, createChatSession, getSessionMessages, deleteChatSession } from '../../services/chatService';
 import { streamChatSSE } from '../../services/sseClient';
-import MarkdownMessage from '../MarkdownMessage';
+import { useConversation, useReadingPosition } from '../chat/useConversation';
+import { Answer, Checklist, MessageActions, JumpToEnd } from '../chat/ChatControls';
 import {
   AgentStepsBlock,
   WebSourcesBlock,
@@ -22,33 +24,21 @@ import {
   MobileDrawer,
   MobileTopBar
 } from './MobileChatComponents';
+import '../../styles/components/chat-cards.css';
 import './MobileChat.css';
 
-export default function MobileChat({ onLogout }) {
+export default function MobileChat({ user, onLogout }) {
   const { t } = useTranslation();
   const { setViewMode } = useViewMode();
   const navigate = useNavigate();
 
-  const [message, setMessage] = useState('');
-  const [attachedImage, setAttachedImage] = useState(null); // { name, base64, previewUrl }
-  const [chatSessions, setChatSessions] = useState(() => {
-    try {
-      const saved = localStorage.getItem('liara_chat_sessions');
-      return saved ? JSON.parse(saved) : [{ id: Date.now(), title: t('mobile.newChat'), messages: [], timestamp: new Date().toISOString() }];
-    } catch {
-      return [{ id: Date.now(), title: t('mobile.newChat'), messages: [], timestamp: new Date().toISOString() }];
-    }
-  });
-
-  const [activeSessionId, setActiveSessionId] = useState(() => {
-    const saved = localStorage.getItem('liara_active_session');
-    return saved ? parseInt(saved, 10) : null;
-  });
-
+  const [chatSessions, setChatSessions] = useState([]);
+  const [activeSessionId, setActiveSessionId] = useState(null);
+  const { message, setMessage, beginSend, history, handleTaskToggle, forget } =
+    useConversation(user.id, activeSessionId, chatSessions, setChatSessions);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [models, setModels] = useState([]);
@@ -56,15 +46,18 @@ export default function MobileChat({ onLogout }) {
     return normalizeChatTask(localStorage.getItem('liara_selected_model'));
   });
 
-  const messagesEndRef = useRef(null);
+  const [attachedImage, setAttachedImage] = useState(null);
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
   const abortControllerRef = useRef(null);
+
+  const selected = useRef(false);
 
   // Load chat sessions from backend/DB on mount
   const loadSessions = useCallback(async () => {
     try {
       const dbSessions = await getChatSessions();
+      if (selected.current) return;
       if (dbSessions && dbSessions.length > 0) {
         const sessions = dbSessions.map((s) => ({
           id: s.id,
@@ -87,7 +80,7 @@ export default function MobileChat({ onLogout }) {
         try {
           const msgs = await getSessionMessages(validActiveId);
           setChatSessions((prev) =>
-            prev.map((s) => (s.id === validActiveId ? { ...s, messages: msgs } : s))
+            prev.map((s) => (s.id === validActiveId && !s.messages.length ? { ...s, messages: msgs } : s))
           );
         } catch (msgErr) {
           console.warn('Could not load session messages:', msgErr);
@@ -120,6 +113,8 @@ export default function MobileChat({ onLogout }) {
 
   // Load messages when selecting a session
   const handleSelectSession = async (sessionId) => {
+    selected.current = true;
+    setAttachedImage(null);
     setActiveSessionId(sessionId);
     localStorage.setItem('liara_active_session', sessionId.toString());
     setDrawerOpen(false);
@@ -129,7 +124,7 @@ export default function MobileChat({ onLogout }) {
       try {
         const msgs = await getSessionMessages(sessionId);
         setChatSessions((prev) =>
-          prev.map((s) => (s.id === sessionId ? { ...s, messages: msgs } : s))
+          prev.map((s) => (s.id === sessionId && !s.messages.length ? { ...s, messages: msgs } : s))
         );
       } catch (err) {
         console.warn('Failed to load session messages:', err);
@@ -137,23 +132,10 @@ export default function MobileChat({ onLogout }) {
     }
   };
 
-  // Auto-scroll on new messages
-  const scrollToBottom = (smooth = true) => {
-    messagesEndRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
-  };
-
   const activeSession = chatSessions.find((s) => s.id === activeSessionId) || chatSessions[0];
   const messages = activeSession?.messages || [];
 
-  useEffect(() => {
-    scrollToBottom(false);
-  }, [activeSessionId]);
-
-  useEffect(() => {
-    if (generating || loading) {
-      scrollToBottom(true);
-    }
-  }, [messages, generating, loading]);
+  const scroll = useReadingPosition(activeSessionId, messages);
 
   // Handle textarea auto-grow
   const handleInputChange = (e) => {
@@ -186,7 +168,7 @@ export default function MobileChat({ onLogout }) {
         reader.readAsDataURL(file);
       }
     } else {
-      setMessage((prev) => `${prev} [Datei: ${file.name}] `);
+      setMessage(message + ` [Datei: ${file.name}] `);
     }
 
     if (fileInputRef.current) {
@@ -215,6 +197,8 @@ export default function MobileChat({ onLogout }) {
   };
 
   const handleNewChat = async () => {
+    selected.current = true;
+    setAttachedImage(null);
     try {
       const newSession = await createChatSession(t('mobile.newChat'));
       const sessionObj = {
@@ -227,11 +211,7 @@ export default function MobileChat({ onLogout }) {
       setActiveSessionId(newSession.id);
       localStorage.setItem('liara_active_session', newSession.id.toString());
     } catch {
-      const localId = Date.now();
-      const localSession = { id: localId, title: t('mobile.newChat'), messages: [], timestamp: new Date().toISOString() };
-      setChatSessions((prev) => [localSession, ...prev]);
-      setActiveSessionId(localId);
-      localStorage.setItem('liara_active_session', localId.toString());
+      window.alert('Chat konnte nicht erstellt werden.');
     }
     setDrawerOpen(false);
   };
@@ -241,31 +221,27 @@ export default function MobileChat({ onLogout }) {
     try {
       await deleteChatSession(sessionId);
     } catch {
-      // Local session list is updated below regardless - best-effort server delete.
+      window.alert('Chat konnte nicht gelöscht werden.');
+      return;
     }
-    setChatSessions((prev) => {
-      const filtered = prev.filter((s) => s.id !== sessionId);
-      if (filtered.length > 0) {
-        if (activeSessionId === sessionId) {
-          setActiveSessionId(filtered[0].id);
-          localStorage.setItem('liara_active_session', filtered[0].id.toString());
-        }
-        return filtered;
-      }
-      const fresh = [{ id: Date.now(), title: t('mobile.newChat'), messages: [], timestamp: new Date().toISOString() }];
-      setActiveSessionId(fresh[0].id);
-      return fresh;
-    });
+    forget(sessionId);
+    const remaining = chatSessions.filter(s => s.id !== sessionId);
+    setChatSessions(remaining);
+    if (activeSessionId === sessionId) {
+      if (remaining.length) await handleSelectSession(remaining[0].id);
+      else setActiveSessionId(null);
+    }
   };
 
-  const handleSendMessage = async (e) => {
+  const handleSendMessage = async (e, override) => {
     e?.preventDefault();
-    const trimmed = message.trim();
+    const trimmed = (override ?? message).trim();
     if ((!trimmed && !attachedImage) || generating || loading) return;
 
+    selected.current = true;
     const textToSend = trimmed || (attachedImage ? 'Beschreibe dieses Bild und erkläre die Details.' : '');
     const imageToSend = attachedImage;
-    setAttachedImage(null);
+    setLoading(true);
 
     // Ensure we have an active session id
     let currSessionId = activeSessionId;
@@ -277,13 +253,15 @@ export default function MobileChat({ onLogout }) {
         localStorage.setItem('liara_active_session', currSessionId.toString());
         setChatSessions((prev) => [{ id: fresh.id, title: fresh.title, messages: [] }, ...prev]);
       } catch {
-        currSessionId = Date.now();
-        setActiveSessionId(currSessionId);
-        localStorage.setItem('liara_active_session', currSessionId.toString());
+        setLoading(false);
+        window.alert('Chat konnte nicht erstellt werden.');
+        return;
       }
     }
 
-    setMessage('');
+    setAttachedImage(null);
+    const finishDraft = override ? null : beginSend();
+    scroll.follow();
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
@@ -296,7 +274,9 @@ export default function MobileChat({ onLogout }) {
       image: imageToSend?.previewUrl,
     };
 
-    const liaraMessage = {
+    const streamId = 'mobile-' + Date.now();
+    let reply = {
+      id: streamId,
       role: 'assistant',
       content: '',
       thinking: '',
@@ -305,17 +285,14 @@ export default function MobileChat({ onLogout }) {
       isStreaming: true,
     };
 
-    setChatSessions((prev) =>
-      prev.map((s) => {
-        if (s.id !== currSessionId) return s;
-        return {
-          ...s,
-          messages: [...(s.messages || []), userMessage, liaraMessage],
-        };
-      })
-    );
-
-    setLoading(true);
+    const update = patch => {
+      reply = { ...reply, ...patch };
+      setChatSessions(replyUpdate(currSessionId, streamId, reply));
+    };
+    setChatSessions(prev => prev.map(s => s.id !== currSessionId ? s : {
+      ...s, messages: [...s.messages, userMessage],
+    }));
+    update({});
     setGenerating(true);
 
     const controller = new AbortController();
@@ -328,225 +305,55 @@ export default function MobileChat({ onLogout }) {
           message: textToSend,
           model: normalizeChatTask(selectedModel),
           session_id: currSessionId,
+          ...(override ? replyTarget(messages.at(-1)) : {}),
           images: imageToSend ? [imageToSend.base64] : undefined,
         },
         {
           signal: controller.signal,
           onEvent: async (parsed) => {
-            if (parsed.type === 'thinking') {
-              setLoading(false);
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      thinking: (last.thinking || '') + (parsed.text || ''),
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'content') {
-              setLoading(false);
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      content: (last.content || '') + (parsed.text || ''),
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'metadata') {
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      model: parsed.model || last.model,
-                      mood: parsed.mood || last.mood,
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'agent_steps') {
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      agentSteps: parsed.items,
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'web_sources') {
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      webSources: parsed.items,
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'image_results') {
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      imageResults: parsed.items,
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'workspace_proposal') {
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      workspaceProposals: [...(last.workspaceProposals || []), parsed],
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'workspace_artifact') {
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      workspaceArtifacts: [...(last.workspaceArtifacts || []), parsed],
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'usage') {
-              const usageData = parsed.usage || {
-                in: parsed.tokens_in,
-                think: parsed.tokens_think,
-                out: parsed.tokens_out,
-                total: parsed.tokens_total
-              };
-              setChatSessions((prev) =>
-                prev.map((s) => {
-                  if (s.id !== currSessionId) return s;
-                  const msgs = [...s.messages];
-                  const last = msgs[msgs.length - 1];
-                  if (last && last.role === 'assistant') {
-                    msgs[msgs.length - 1] = {
-                      ...last,
-                      tokens: usageData,
-                    };
-                  }
-                  return { ...s, messages: msgs };
-                })
-              );
-            } else if (parsed.type === 'done') {
-              setLoading(false);
-              if (parsed.usage) {
-                setChatSessions((prev) =>
-                  prev.map((s) => {
-                    if (s.id !== currSessionId) return s;
-                    const msgs = [...s.messages];
-                    const last = msgs[msgs.length - 1];
-                    if (last && last.role === 'assistant') {
-                      msgs[msgs.length - 1] = {
-                        ...last,
-                        tokens: parsed.usage,
-                      };
-                    }
-                    return { ...s, messages: msgs };
-                  })
-                );
-              }
+            setLoading(false);
+            switch (parsed.type) {
+              case 'thinking': update({ thinking: reply.thinking + (parsed.text || '') }); break;
+              case 'content': update({ content: reply.content + (parsed.text || '') }); break;
+              case 'metadata':
+                if (parsed.resumed_reply) setChatSessions(syncInterruptedReply(currSessionId, parsed.resumed_reply));
+                update({ promptId: parsed.user_message_id, model: parsed.model || reply.model, mood: parsed.mood || reply.mood });
+                break;
+              case 'tasks': update({ tasks: parsed.items }); break;
+              case 'agent_steps': update({ agentSteps: parsed.items }); break;
+              case 'web_sources': update({ webSources: parsed.items }); break;
+              case 'image_results': update({ imageResults: parsed.items }); break;
+              case 'workspace_proposal': update({ workspaceProposals: [...(reply.workspaceProposals || []), parsed] }); break;
+              case 'workspace_artifact': update({ workspaceArtifacts: [...(reply.workspaceArtifacts || []), parsed] }); break;
+              case 'usage':
+                update({ tokens: parsed.usage || {
+                  in: parsed.tokens_in, think: parsed.tokens_think, out: parsed.tokens_out, total: parsed.tokens_total
+                } });
+                break;
+              case 'done':
+                if (parsed.usage) update({ tokens: parsed.usage });
+                break;
+              case 'persisted': update({ persisted: parsed.success, id: parsed.message_id || reply.id }); break;
             }
           },
         }
       );
+      if (controller.signal.aborted) update({ failure: 'Anfrage abgebrochen.' });
     } catch (err) {
-      if (err.name !== 'AbortError') {
-        console.error('Chat error:', err);
-        setChatSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== currSessionId) return s;
-            const msgs = [...s.messages];
-            const last = msgs[msgs.length - 1];
-            if (last && last.role === 'assistant') {
-              msgs[msgs.length - 1] = {
-                ...last,
-                content: `⚠️ Fehler bei der Verbindung: ${err.message || 'Verbindungsabbruch'}`,
-              };
-            }
-            return { ...s, messages: msgs };
-          })
-        );
-      }
+      update({ failure: err.name === 'AbortError' ? 'Anfrage abgebrochen.' : err.message || 'Verbindungsabbruch' });
     } finally {
+      finishDraft?.(reply.persisted ?? !reply.failure);
+      update({ isStreaming: false });
       setLoading(false);
       setGenerating(false);
       abortControllerRef.current = null;
-      setChatSessions((prev) =>
-        prev.map((s) => {
-          if (s.id !== currSessionId) return s;
-          const msgs = [...s.messages];
-          const last = msgs[msgs.length - 1];
-          if (last && last.role === 'assistant') {
-            msgs[msgs.length - 1] = { ...last, isStreaming: false };
-          }
-          return { ...s, messages: msgs };
-        })
-      );
     }
   };
 
-  const handleStopGeneration = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-    }
-    setLoading(false);
-    setGenerating(false);
+  const handleStopGeneration = (event) => {
+    event.preventDefault();
+    abortControllerRef.current?.abort();
   };
-
-  const filteredSessions = chatSessions.filter((s) =>
-    (s.title || '').toLowerCase().includes(searchQuery.toLowerCase())
-  );
 
   return (
     <div className="mobile-chat-app">
@@ -587,17 +394,15 @@ export default function MobileChat({ onLogout }) {
         isOpen={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         onNewChat={handleNewChat}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        sessions={filteredSessions}
+        history={history}
         activeSessionId={activeSessionId}
-        onSelectSession={handleSelectSession}
+        onSelectSession={id => { scroll.find(id, history.query); handleSelectSession(id); }}
         onDeleteSession={handleDeleteSession}
         t={t}
       />
 
       {/* Messages Feed */}
-      <main className="mobile-chat-feed">
+      <main className="mobile-chat-feed" {...scroll.feedProps}>
         {messages.length === 0 ? (
           <div className="mobile-chat-empty">
             <div className="mobile-empty-logo">
@@ -611,7 +416,7 @@ export default function MobileChat({ onLogout }) {
             const isUser = msg.role === 'user' || msg.sender === 'user';
             const text = msg.content || msg.text || '';
             return (
-              <div key={index} className={`mobile-msg-row ${isUser ? 'user-row' : 'assistant-row'}`}>
+              <div key={activeSessionId + ':' + index} data-turn={index} className={`mobile-msg-row ${isUser ? 'user-row' : 'assistant-row'}`}>
                 {!isUser && (
                   <div className="mobile-msg-avatar">
                     <img src={liaraLogo} alt="LIARA" className="mobile-avatar-img" />
@@ -633,9 +438,10 @@ export default function MobileChat({ onLogout }) {
                     />
                   )}
 
+                  {!isUser && <Checklist msg={msg} toggle={handleTaskToggle} />}
                   {/* Message Content */}
                   {text ? (
-                    <MarkdownMessage content={text} />
+                    <Answer content={text} sessionId={activeSessionId} collapse={!isUser && !msg.isStreaming} />
                   ) : msg.isStreaming || (loading && index === messages.length - 1) ? (
                     <div className="mobile-typing-indicator">
                       <span />
@@ -651,6 +457,9 @@ export default function MobileChat({ onLogout }) {
                   {msg.webSources && <WebSourcesBlock sources={msg.webSources} />}
                   {msg.imageResults && <ImageResultsBlock images={msg.imageResults} />}
 
+                  <MessageActions messages={messages} index={index} sessionId={activeSessionId}
+                    draft={message} edit={setMessage} input={textareaRef}
+                    busy={generating || loading || !!attachedImage} send={handleSendMessage} />
                   {/* Message Footer with Model & Tokens */}
                   {!isUser && (
                     <MobileBubbleFooter
@@ -666,8 +475,9 @@ export default function MobileChat({ onLogout }) {
             );
           })
         )}
-        <div ref={messagesEndRef} />
+
       </main>
+      <JumpToEnd scroll={scroll} />
 
       {/* Floating Bottom Input Pill (ChatGPT/Copilot Style) */}
       <footer className="mobile-bottom-bar">
@@ -713,18 +523,19 @@ export default function MobileChat({ onLogout }) {
             onChange={handleInputChange}
             onPaste={handlePaste}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 handleSendMessage();
               }
             }}
             placeholder={attachedImage ? 'Frage zum Bild eingeben...' : t('mobile.inputPlaceholder')}
+            disabled={loading && !activeSessionId}
             className="mobile-textarea"
           />
 
           {generating || loading ? (
             <button
-              type="button"
+              key="stop" type="button"
               className="mobile-send-btn stop"
               onClick={handleStopGeneration}
               title={t('mobile.stop')}
@@ -733,7 +544,7 @@ export default function MobileChat({ onLogout }) {
             </button>
           ) : (
             <button
-              type="submit"
+              key="send" type="submit"
               disabled={!message.trim() && !attachedImage}
               className="mobile-send-btn send"
               title={t('chat.send')}

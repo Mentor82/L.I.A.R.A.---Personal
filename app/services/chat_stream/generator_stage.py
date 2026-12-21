@@ -35,6 +35,7 @@ from services.chat_stream.lock_guard import (
     SessionLockTimeoutError,
     SessionLockUnavailableError,
     _acquire_session_lock,
+    acquire_stream_lock,
     _race_with_lock_lost,
     _release_session_lock,
     _session_lock_watchdog,
@@ -44,6 +45,7 @@ from services.chat_stream.prompt_stage import (
     _build_agent_step_label,
     assemble_streaming_system_prompt,
     load_canonical_history,
+    matches_latest_reply,
 )
 from services.chat_stream.persistence_stage import (
     DuplicateTurn,
@@ -89,6 +91,9 @@ async def stream_ollama_response(
     session_lock=None,
     images: Optional[List[str]] = None,
     turn_id=None,
+    reply_to_id=None,
+    partial_reply=None,
+    reply_prompt_id=None,
 ) -> AsyncGenerator[str, None]:
     """Streame Ollama-Response via Server-Sent Events."""
     use_cluster = cluster_configured()
@@ -109,7 +114,7 @@ async def stream_ollama_response(
 
     if session_lock is None and session_id is not None:
         try:
-            session_lock = await asyncio.to_thread(acquire_fn, session_id)
+            session_lock = await acquire_stream_lock(acquire_fn, session_id)
         except SessionLockTimeoutError:
             logger.error("Session generation lock acquisition timed out for session %s", session_id)
             yield f"data: {json.dumps({'type': 'error', 'error': 'Die vorherige Anfrage in dieser Sitzung läuft noch oder hat das Zeitlimit überschritten.'})}\n\n"
@@ -123,6 +128,22 @@ async def stream_ollama_response(
             yield f"data: {json.dumps({'type': 'error', 'error': 'Sitzungsfehler aufgetreten. Bitte versuche es erneut.'})}\n\n"
             return
 
+    current = None
+    if reply_to_id is not None or partial_reply is not None or reply_prompt_id is not None:
+        try:
+            with SessionLocal() as db_turn:
+                current = matches_latest_reply(
+                    db_turn, session_id, user_id, reply_to_id, partial_reply, reply_prompt_id
+                )
+        except Exception:
+            logger.exception("Could not verify previous reply")
+            current = False
+        if not current:
+            _release_session_lock(session_lock)
+            detail = "Die Antwort ist nicht mehr aktuell oder noch nicht gespeichert. Bitte lade den Chat neu."
+            yield f"data: {json.dumps({'type': 'error', 'error': detail})}\n\n"
+            return
+
     if session_lock is not None:
         lock_watchdog_task = asyncio.create_task(watchdog_fn(session_lock, lock_lost_event))
 
@@ -130,6 +151,10 @@ async def stream_ollama_response(
         try:
             with SessionLocal() as db_turn:
                 conversation_history = load_canonical_history(db_turn, session_id, user_id=user_id)
+                # A stopped turn can leave a persisted prompt without a reply.
+                # Keep it visible in history, but never replay it as a new task.
+                while conversation_history and conversation_history[-1]["role"] == "user":
+                    conversation_history.pop()
         except Exception:
             logger.exception("Could not load previous chat turns")
             conversation_history = []
@@ -204,6 +229,12 @@ async def stream_ollama_response(
 
     try:
         metadata = {'type': 'metadata', 'model': model, 'mood': mood_snapshot["mood"]}
+        if current and reply_to_id is None:
+            metadata['resumed_reply'] = {
+                'id': current.id, 'content': current.content, 'prompt_id': reply_prompt_id,
+            }
+        if user_message_id:
+            metadata['user_message_id'] = user_message_id
         if session_id:
             metadata['session_id'] = session_id
         if direct:
@@ -617,18 +648,25 @@ async def stream_ollama_response(
         yield f"data: {json.dumps({'type': 'error', 'error': {'error_type': 'unknown_error', 'message': f'Unbekannter Fehler: {str(e)}', 'timestamp': datetime.now().isoformat(), 'recoverable': False, 'suggestion': 'Kontaktiere System-Admin'}})}\n\n"
 
     finally:
+        def finish_lock():
+            if lock_watchdog_task is not None:
+                lock_watchdog_task.cancel()
+            if not lock_lost_event.is_set():
+                _release_session_lock(session_lock)
+
         if not lock_lost_event.is_set() and not persisted_attempted and full_response_text.strip() and user_id is not None and session_id is not None:
-            try:
-                await asyncio.to_thread(_persist_turn, True)
-            except Exception as e:
-                logger.error(f"Interrupted-turn persistence failed: {e}")
+            # Even a repeated disconnect cancellation must let the DB write
+            # finish before the next request can read this turn.
+            saving = asyncio.create_task(asyncio.to_thread(_persist_turn, True))
 
+            def after_save(task):
+                finish_lock()
+                if not task.cancelled() and task.exception() is not None:
+                    logger.error("Interrupted-turn persistence failed: %s", task.exception())
+
+            saving.add_done_callback(after_save)
+            await asyncio.shield(asyncio.gather(saving, return_exceptions=True))
+        else:
+            finish_lock()
         if lock_watchdog_task is not None:
-            lock_watchdog_task.cancel()
-            try:
-                await asyncio.gather(lock_watchdog_task, return_exceptions=True)
-            except Exception:
-                pass
-
-        if not lock_lost_event.is_set():
-            _release_session_lock(session_lock)
+            await asyncio.gather(lock_watchdog_task, return_exceptions=True)

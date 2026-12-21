@@ -326,7 +326,7 @@ function AuthenticatedApp({
         <Suspense fallback={<PageLoader />}>
           <Routes>
             <Route path="/" element={<Navigate to="/chat" replace />} />
-            <Route path="/chat" element={isGuest ? <GuestChat /> : <MobileChat user={user} onLogout={handleLogout} />} />
+            <Route path="/chat" element={isGuest ? <GuestChat /> : <MobileChat key={user.id} user={user} onLogout={handleLogout} />} />
             <Route path="/workspace" element={<MobileWorkspace />} />
             <Route path="/settings" element={<MobileSettings user={user} onLogout={handleLogout} />} />
             <Route path="/config" element={<MobileSettings user={user} onLogout={handleLogout} />} />
@@ -410,7 +410,7 @@ function AuthenticatedApp({
         <Suspense fallback={<PageLoader />}>
           <Routes>
             <Route path="/" element={<Navigate to="/chat" replace />} />
-            <Route path="/chat" element={isGuest ? <GuestChat /> : <Chat />} />
+            <Route path="/chat" element={isGuest ? <GuestChat /> : <Chat key={user.id} user={user} />} />
             {!isGuest && (
               <>
                 <Route path="/mood" element={<MoodDashboard />} />

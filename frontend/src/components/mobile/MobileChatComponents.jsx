@@ -1,3 +1,4 @@
+import { HistoryFilter, SessionButtons } from '../chat/ChatControls';
 import { modelDisplayName } from '../../utils/chatTasks';
 import React, { useState, useEffect, useRef } from 'react';
 import MarkdownMessage from '../MarkdownMessage';
@@ -85,9 +86,7 @@ export function MobileDrawer({
   isOpen,
   onClose,
   onNewChat,
-  searchQuery,
-  onSearchChange,
-  sessions,
+  history,
   activeSessionId,
   onSelectSession,
   onDeleteSession,
@@ -108,20 +107,12 @@ export function MobileDrawer({
           </button>
         </div>
 
-        <div className="mobile-drawer-search">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder={t('mobile.searchChats')}
-          />
-        </div>
-
+        <HistoryFilter history={history} />
         <div className="mobile-drawer-list">
-          {sessions.length === 0 ? (
+          {history.visible.length === 0 ? (
             <div className="mobile-drawer-empty">{t('mobile.noChatsFound')}</div>
           ) : (
-            sessions.map((session) => (
+            history.visible.map((session) => (
               <div
                 key={session.id}
                 className={`mobile-session-item ${session.id === activeSessionId ? 'active' : ''}`}
@@ -136,6 +127,7 @@ export function MobileDrawer({
                 >
                   🗑️
                 </button>
+                <SessionButtons history={history} id={session.id} />
               </div>
             ))
           )}

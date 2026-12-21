@@ -11,7 +11,9 @@ import asyncio
 import logging
 from typing import Optional
 
+from anyio import CancelScope
 from fastapi import HTTPException
+from fastapi.responses import StreamingResponse
 from api.models.mood_state import MoodHistoryEntry
 from services.redis_service import get_redis_service
 
@@ -161,6 +163,21 @@ def _release_session_lock(lock) -> None:
         logger.debug(f"Session generation lock release skipped: {e}")
 
 
+async def acquire_stream_lock(acquire, session_id):
+    """Redis acquisition can finish in its worker after the HTTP client left."""
+    pending = asyncio.create_task(asyncio.to_thread(acquire, session_id))
+
+    def release_late(task):
+        if not task.cancelled() and task.exception() is None:
+            _release_session_lock(task.result())
+
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        pending.add_done_callback(release_late)
+        raise
+
+
 async def _race_with_lock_lost(coro_or_future, lock_lost_event: Optional[asyncio.Event]):
     """
     Awaits an async operation while watching lock_lost_event.
@@ -201,6 +218,16 @@ async def _with_lock_lost_guard(async_iterable, lock_lost_event: Optional[asynci
         yield item
 
 
+class ChatStreamResponse(StreamingResponse):
+    """ASGI may disconnect during send, while both generators are suspended."""
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            with CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
 async def _with_sse_keepalive(source, interval: float = SSE_KEEPALIVE_INTERVAL):
     """
     Interleaves ': keep-alive\\n\\n' SSE comment lines into `source` whenever nothing real is yielded.
@@ -221,15 +248,18 @@ async def _with_sse_keepalive(source, interval: float = SSE_KEEPALIVE_INTERVAL):
             else:
                 yield ": keep-alive\n\n"
     finally:
-        if pending is not None:
-            pending.cancel()
-            try:
-                await pending
-            except (asyncio.CancelledError, StopAsyncIteration, Exception):
-                pass
-        aclose = getattr(source, "aclose", None)
-        if aclose is not None:
-            try:
-                await aclose()
-            except Exception:
-                pass
+        # Starlette cancels the enclosing AnyIO scope on disconnect.
+        # Let the generator finish its finally block even on repeated cancellation.
+        with CancelScope(shield=True):
+            if pending is not None:
+                pending.cancel()
+                try:
+                    await pending
+                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                    pass
+            aclose = getattr(source, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass

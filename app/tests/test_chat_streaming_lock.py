@@ -564,3 +564,50 @@ class TestChatStreamingLock(unittest.IsolatedAsyncioTestCase):
                 yielded.append(chunk)
 
         self.assertEqual(yielded, ["chunk_1"])
+
+
+class DisconnectDuringAcquire(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_acquire_releases_late_lock(self):
+        import threading
+        from services.chat_stream.lock_guard import acquire_stream_lock
+
+        started, resume = threading.Event(), threading.Event()
+        released = asyncio.Event()
+        lock = MagicMock()
+        lock.release.side_effect = released.set
+
+        def acquire(_):
+            started.set()
+            resume.wait(3)
+            return lock
+
+        turn = asyncio.create_task(acquire_stream_lock(acquire, 42))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            turn.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await turn
+            lock.release.assert_not_called()
+        finally:
+            resume.set()
+        await asyncio.wait_for(released.wait(), 2)
+        lock.release.assert_called_once()
+
+    async def test_disconnect_while_sending_closes_source(self):
+        from services.chat_stream.lock_guard import ChatStreamResponse
+        closed = asyncio.Event()
+
+        async def source():
+            try:
+                yield "data: partial"
+            finally:
+                closed.set()
+
+        async def disconnected(event):
+            if event["type"] == "http.response.body":
+                raise OSError("closed")
+
+        response = ChatStreamResponse(_with_sse_keepalive(source()))
+        with self.assertRaises(OSError):
+            await response.stream_response(disconnected)
+        self.assertTrue(closed.is_set())

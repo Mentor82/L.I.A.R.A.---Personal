@@ -105,3 +105,13 @@ export async function updateSessionTitle(sessionId, title) {
   
   return await response.json()
 }
+
+export async function searchChatHistory(query, signal) {
+  const response = await sessionFetch('/api/chat/sessions/search', {
+    method: 'POST', signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query })
+  })
+  if (!response.ok) throw new Error('Verlaufssuche fehlgeschlagen')
+  return response.json()
+}

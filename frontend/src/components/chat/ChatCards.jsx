@@ -29,13 +29,15 @@ export function TaskListBlock({ tasks, onToggle }) {
         <ul className="task-list-content">
           {tasks.map((item) => (
             <li key={item.id} className={`task-list-item ${item.done ? 'done' : ''}`}>
-              <input
-                type="checkbox"
-                checked={!!item.done}
-                disabled={!onToggle}
-                onChange={onToggle ? () => onToggle(item.id, !item.done) : undefined}
-              />
-              <span>{renderInlineMarkdown(item.label)}</span>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!!item.done}
+                  disabled={!onToggle}
+                  onChange={onToggle ? () => onToggle(item.id, !item.done) : undefined}
+                />
+                <span>{renderInlineMarkdown(item.label)}</span>
+              </label>
             </li>
           ))}
         </ul>

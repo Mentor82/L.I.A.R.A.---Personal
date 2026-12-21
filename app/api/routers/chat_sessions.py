@@ -10,7 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 import json
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from datetime import datetime
 
 from core.dependencies import require_active_user
@@ -124,6 +124,31 @@ async def get_chat_sessions(
         })
     
     return sessions
+
+
+class HistorySearch(BaseModel):
+    query: str = Field(min_length=1, max_length=160)
+
+
+@router.post("/sessions/search")
+async def search_chat_history(
+    request: HistorySearch,
+    current_user: User = Depends(require_active_user),
+    db: Session = Depends(get_db),
+):
+    """Literal substring search, including messages not loaded by the browser."""
+    query = request.query.strip()
+    if not query:
+        return []
+    escaped = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    rows = db.execute(text("""
+        SELECT DISTINCT m.session_id
+        FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id
+        WHERE s.user_id = :owner AND (m.user_id = :owner OR m.user_id IS NULL)
+          AND m.role IN ('user', 'assistant')
+          AND lower(m.content) LIKE lower(:pattern) ESCAPE '!'
+    """), {"owner": current_user.id, "pattern": f"%{escaped}%"})
+    return [row.session_id for row in rows]
 
 
 @router.post("/sessions", response_model=ChatSession)
