@@ -18,6 +18,7 @@ from liara_engine.memory.mood_system import MoodSystem
 from liara_engine.nlp.reply_review import reply_review
 from liara_engine.nlp.task_continuation import continuation, is_text_resume
 from services.linep_provider import LinepOutputLimitError
+from services.recall_shadow import observe as observe_recall
 from services.chat_model_info import (
     estimate_ram_needed,
     recommended_for_system,
@@ -511,9 +512,7 @@ async def chat_with_liara(
 
 
 async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session):
-    """
-    Chat mit Liara über Ollama mit Intent Detection und Personalisierung
-    """
+    """Chat mit Liara über Ollama mit Intent Detection und Personalisierung."""
     # Nested DB contexts close their own session. Persist via the request session.
     request_db = db
 
@@ -527,8 +526,8 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             message=request.message
         )
     
+    history = direct = user_prefs = None
     try:
-        history = None
         if request.session_id and (MoodSystem.needs_context(request.message) or continuation(request.message)):
             from services.chat_stream.prompt_stage import load_canonical_history
             history = load_canonical_history(
@@ -976,6 +975,10 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             status_code=500,
             detail=f"Chat error: {str(e)}"
         )
+    finally:
+        observe_recall(request.message, history=history, local=bool(direct),
+                       memory_enabled=user_prefs.get("memory_enabled") if user_prefs else None,
+                       session_verified=True if history else None)
 
 
 class ImageGenerationRequest(BaseModel):

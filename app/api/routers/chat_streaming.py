@@ -218,9 +218,11 @@ async def stream_chat(
     if location_context:
         enhanced_context += location_context
 
+    concept_calls = 0
     relevant_concepts = None
     if not direct and user_prefs['memory_enabled']:
         try:
+            concept_calls += 1
             relevant_concepts = get_relevant_context(user_id=current_user.id, query_text=request.message, limit=5)
 
             # Trigger b (siehe memory_verification.py): der Nutzer widerspricht
@@ -248,6 +250,7 @@ async def stream_chat(
                 # reversibel), während ein verpasster echter Widerspruch die
                 # Poisoning-Lücke, die dieses ganze System schließen soll,
                 # einfach offen lässt.
+                concept_calls += 1
                 correction_candidates = get_relevant_context(
                     user_id=current_user.id, query_text=request.message, limit=5, min_similarity=0.5
                 )
@@ -354,6 +357,7 @@ async def stream_chat(
             web_search_risk_score=web_search_risk_score,
             action_result=action_result,
             memory_context=relevant_concepts,
+            shadow_concept_calls=concept_calls,
             conversation_history=None,
             session_id=session_id,
             user_id=current_user.id,

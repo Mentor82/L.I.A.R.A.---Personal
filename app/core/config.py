@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     # by default; the static host/port point at the linep-server already
     # running locally on this same machine, not a remote/dynamic cluster.
     linep_enabled: bool = False
+    recall_shadow_enabled: bool = False
     linep_host: str = "127.0.0.1"
     linep_port: int = 11435
     linep_timeout_seconds: float = 180.0

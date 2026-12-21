@@ -16,9 +16,13 @@ _LOCAL = re.compile(
 )
 
 
+def is_clock_question(message: str) -> bool:
+    return bool(_CLOCK_QUESTION.search(message))
+
+
 def temporal_prompt(message: str, tools_enabled: bool = True) -> str:
     """Keep the server's wall clock out of answers about a user's local time."""
-    if tools_enabled and _CLOCK_QUESTION.search(message):
+    if tools_enabled and is_clock_question(message):
         return (
             "Für die aktuelle Uhrzeit nutze get_current_time, falls noch kein Ergebnis vorliegt. "
             "Ohne Ortsangabe lass timezone weg. Verwende ausschließlich formatted und timezone "

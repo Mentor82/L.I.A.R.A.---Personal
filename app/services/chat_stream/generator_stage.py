@@ -28,6 +28,7 @@ from services.tool_executor import get_tool_executor
 from services.tool_parser import ToolCall
 from services.tool_run import PLAN, ToolRun
 from services.chat_reads import SUMMARY, model_result, read_plan
+from services.recall_shadow import observe as observe_recall
 from services.tool_dispatch import InvalidToolCall, ToolDispatch
 
 from services.chat_stream.lock_guard import (
@@ -94,6 +95,7 @@ async def stream_ollama_response(
     reply_to_id=None,
     partial_reply=None,
     reply_prompt_id=None,
+    shadow_concept_calls=None,
 ) -> AsyncGenerator[str, None]:
     """Streame Ollama-Response via Server-Sent Events."""
     use_cluster = cluster_configured()
@@ -147,6 +149,7 @@ async def stream_ollama_response(
     if session_lock is not None:
         lock_watchdog_task = asyncio.create_task(watchdog_fn(session_lock, lock_lost_event))
 
+    history_available = True
     if conversation_history is None and user_id is not None and session_id is not None:
         try:
             with SessionLocal() as db_turn:
@@ -157,9 +160,14 @@ async def stream_ollama_response(
                     conversation_history.pop()
         except Exception:
             logger.exception("Could not load previous chat turns")
+            history_available = False
             conversation_history = []
 
     direct = local_reply(message, history=conversation_history)
+    if shadow_concept_calls is not None:
+        observe_recall(message, history=conversation_history if history_available else None,
+                       local=bool(direct), memory_enabled=memory_enabled,
+                       session_verified=bool(user_id and session_id), stream_calls=shadow_concept_calls)
     if direct:
         model = "local"
     mood_system = mood_cls(user_id, session_id=session_id)
