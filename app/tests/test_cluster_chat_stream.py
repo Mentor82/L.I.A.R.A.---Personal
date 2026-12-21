@@ -75,20 +75,25 @@ async def test_authenticated_structured_tool_roundtrip_sse(stream_environment):
 async def test_checklist_followup_guidance_and_token_limit(stream_environment, state):
     requests = []
     count = 2 if state == "updated" else 1
-    items = [] if state == "empty" else [{"text": "Status prüfen", "done": False}]
+    items = [] if state == "empty" else [{"id": "step-0", "label": "Status prüfen", "done": False}]
     result = {"success": state != "blocked", "result": {"type": "tasks", "items": items}}
+    results = [result]
+    if state == "updated":
+        results.append(deepcopy(result))
+        results[-1]["result"]["items"][0]["done"] = True
 
     async def stream(model, messages, max_tokens, temperature, tools=None):
         requests.append((deepcopy(messages), max_tokens))
         if len(requests) <= count:
+            mark = "x" if len(requests) == 2 else " "
             yield "tool_call", json.dumps({"id": str(len(requests)), "function": {
-                "name": "update_task_checklist", "arguments": {"markdown": "- [ ] Status prüfen"}}})
+                "name": "update_task_checklist", "arguments": {"markdown": f"- [{mark}] Status prüfen"}}})
         elif state == "length":
             raise LinepOutputLimitError("limit")
         else:
             yield "content", "Ist der Server erreichbar?"
 
-    execute = AsyncMock(return_value=result)
+    execute = AsyncMock(side_effect=results)
     with patch("services.chat_stream.generator_stage.get_linep_provider") as provider, \
          patch("services.chat_stream.generator_stage.get_tool_executor") as executor:
         provider.return_value.chat_stream = stream
@@ -101,10 +106,10 @@ async def test_checklist_followup_guidance_and_token_limit(stream_environment, s
     marker = "Die Checkliste ist bereits im Chat sichtbar"
     assert marker not in requests[0][0][0]["content"]
     assert len({limit for _, limit in requests}) == 1
-    for messages, _ in requests[1:]:
+    for (messages, _), expected in zip(requests[1:], results):
         assert messages[0]["role"] == "system"
         assert messages[0]["content"].count(marker) == int(state not in ("blocked", "empty"))
-        assert json.loads(messages[-1]["content"]) == result
+        assert json.loads(messages[-1]["content"]) == expected
     assert sum(e["type"] == "tasks" for e in events) == (0 if state == "blocked" else count)
     assert sum(e["type"] == "done" for e in events) == int(state != "length")
     if state == "length":

@@ -56,6 +56,7 @@ from services.chat_stream.generator_helpers import (
     web_search_events, _answer_error, tool_result_events,
 )
 from services.chat_stream.response_blocks import ResponseBlocks, ResponseState
+from services.chat_stream.round_text import RoundText
 from services.chat_stream.request_stage import chat_tools, ollama_payload, prepare_context
 
 logger = logging.getLogger(__name__)
@@ -162,9 +163,13 @@ async def stream_ollama_response(
     persisted_attempted = False
 
     def record_content(part):
-        nonlocal full_response_text, turn_content
-        turn_content += part
-        if review:
+        delta = round_text.feed(part, response_state.tasks)
+        if not review and delta:
+            return publish(delta)
+
+    def publish(part):
+        nonlocal full_response_text
+        if not part:
             return None
         full_response_text += part
         try:
@@ -346,7 +351,7 @@ async def stream_ollama_response(
 
             # LiNeP raises on missing COMPLETED. Ollama requires explicit done.
             completed = transport == "linep"
-            turn_content = ""
+            round_text = RoundText(full_response_text)
             turn_tool_calls = []
             blocks = ResponseBlocks(
                 response_state, record_content, user_id, session_id,
@@ -438,7 +443,7 @@ async def stream_ollama_response(
                 agent_tool_used = True
                 messages.append({
                     "role": "assistant",
-                    "content": turn_content,
+                    "content": round_text.raw,
                     "tool_calls": turn_tool_calls
                 })
 
@@ -478,28 +483,32 @@ async def stream_ollama_response(
                         yield event
                     inner_result = tool_result.get("result") or {}
                     if tool_result.get("success") and inner_result.get("type") == "tasks":
-                        response_state.tasks = inner_result.get("items", [])
+                        if event := response_state.update_tasks(inner_result.get("items", [])):
+                            yield event
                         if response_state.tasks:
                             note_visible_checklist(messages)
-                        yield f"data: {json.dumps({'type': 'tasks', 'items': response_state.tasks})}\n\n"
 
                     tool_message = {"role": "tool", "content": json.dumps(tool_result)}
                     if tc.get("id"):
                         tool_message["tool_call_id"] = tc["id"]
                     messages.append(tool_message)
 
+                if event := publish(round_text.finish(response_state.tasks)):
+                    yield event
                 continue
 
             # Authenticated chat expects a visible final answer. Tool success
             # and text emitted before a tool call do not satisfy that contract.
-            if turn_tool_calls or not turn_content.strip():
+            if turn_tool_calls or not round_text.raw.strip():
                 yield _answer_error("empty_response")
                 return
             break
 
-        if review:
-            full_response_text = review.check(turn_content)
-            yield f"data: {json.dumps({'type': 'content', 'text': full_response_text})}\n\n"
+        final = review.check(round_text.raw) if review else round_text.finish(response_state.tasks)
+        if response_state.tasks and not (full_response_text + final).strip():
+            final = "Die Checkliste ist im Chat verfügbar."
+        if event := publish(final):
+            yield event
 
         mood_updated = False
         if user_id is not None:

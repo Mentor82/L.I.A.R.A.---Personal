@@ -25,6 +25,12 @@ class ResponseState:
         self.thinking += text
         return f"data: {json.dumps({'type': 'thinking', 'text': text})}\n\n"
 
+    def update_tasks(self, items: list[dict]) -> Optional[str]:
+        if self.tasks == items:
+            return None
+        self.tasks = items
+        return f"data: {json.dumps({'type': 'tasks', 'items': items})}\n\n"
+
 
 class ResponseBlocks:
     """One set of splitters per model iteration, in wire processing order."""
@@ -77,8 +83,8 @@ class ResponseBlocks:
                 continue
             if isinstance(extractor, TaskBlockExtractor):
                 for block in blocks:
-                    self.state.tasks = parse_task_items(block)
-                    yield f"data: {json.dumps({'type': 'tasks', 'items': self.state.tasks})}\n\n"
+                    if event := self.state.update_tasks(parse_task_items(block)):
+                        yield event
             elif isinstance(extractor, FactCheckBlockExtractor):
                 for block in blocks:
                     yield f"data: {json.dumps({'type': 'factcheck', 'items': parse_factcheck_items(block)})}\n\n"
