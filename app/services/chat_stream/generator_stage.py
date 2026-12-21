@@ -26,6 +26,7 @@ from services.ollama_capabilities import model_supports_tools, get_model_num_pre
 from liara_engine.actions.local_reply import local_reply
 from services.tool_executor import get_tool_executor
 from services.tool_parser import ToolCall
+from services.tool_run import PLAN, ToolRun
 from services.tool_dispatch import InvalidToolCall, ToolDispatch
 
 from services.chat_stream.lock_guard import (
@@ -267,6 +268,8 @@ async def stream_ollama_response(
             vision_context=vision_context,
         )
 
+        if supports_tools:
+            system_prompt += "\n\n" + PLAN
         followup = continuation(message, conversation_history)
         if followup:
             system_prompt += f"\n\nFür diese Antwort gilt: {followup.instruction}"
@@ -321,8 +324,10 @@ async def stream_ollama_response(
             yield event
 
         dispatch = ToolDispatch()
-        MAX_AGENT_ITERATIONS = 3
-        agent_tool_used = False
+        normal_rounds = 3
+        run = ToolRun(request=message)
+        max_rounds = normal_rounds + max(0, len(run.named_reads) - 1)
+        offered = ollama_tools
         agent_steps: List[Dict] = []
 
         db_config = SessionLocal()
@@ -342,14 +347,17 @@ async def stream_ollama_response(
             else:
                 logger.warning("[LiNeP-Switch] LINEP_ENABLED, but linep-server unreachable -> fallback to Ollama-HTTP (session=%s)", session_id)
 
-        for iteration in range(MAX_AGENT_ITERATIONS + 1):
+        for iteration in range(max_rounds + 1):
             _check_lock_held()
-            iteration_tools = ollama_tools if iteration < MAX_AGENT_ITERATIONS else None
+            # Extra rounds may only complete explicitly named, still missing reads.
+            if iteration >= normal_rounds:
+                offered = run.remaining_reads(offered)
+            iteration_tools = offered if iteration < max_rounds else None
 
             if iteration_tools is None and ollama_tools:
                 messages.append({
                     "role": "user",
-                    "content": "Es sind keine weiteren Tool-Aufrufe mehr möglich. Bitte beantworte die ursprüngliche Frage jetzt direkt mit den bisher erhaltenen Informationen."
+                    "content": "Es sind keine weiteren Tool-Aufrufe mehr möglich. Bitte beantworte die ursprüngliche Frage jetzt direkt mit den bisher erhaltenen Informationen. Kennzeichne fehlende Abfragen als ungeprüft, nicht als leere Listen."
                 })
 
             payload = ollama_payload(model, messages, temperature, num_predict, iteration_tools)
@@ -443,8 +451,8 @@ async def stream_ollama_response(
                 yield _answer_error("empty_response")
                 return
             turn_tool_calls = dispatch.prepare(turn_tool_calls, iteration_tools)
-            if turn_tool_calls and iteration < MAX_AGENT_ITERATIONS:
-                agent_tool_used = True
+            if turn_tool_calls and iteration_tools:
+                previous_count = run.executions
                 messages.append({
                     "role": "assistant",
                     "content": round_text.raw,
@@ -458,58 +466,64 @@ async def stream_ollama_response(
                     if event := publish(round_text.before_tool(first_tool)):
                         yield event
                 tool_executor = get_tool_executor()
-                for tc in turn_tool_calls:
-                    _check_lock_held()
-                    fn = tc.get("function", {})
-                    tool_name = fn.get("name", "")
-                    arguments = fn.get("arguments") or {}
+                async def invoke(name, args):
+                    call = ToolCall(tool_name=name, parameters=args, raw_text="", confidence=1.0)
+                    return await tool_executor.execute(
+                        call, user_id or 0, session_id=session_id,
+                        user_message=message, custom_instructions=custom_instructions,
+                    )
 
-                    agent_steps.append({
-                        "id": f"step-{len(agent_steps)}",
-                        "label": _build_agent_step_label(tool_name, arguments),
-                        "status": "running"
-                    })
+                for group in run.groups(turn_tool_calls):
+                    _check_lock_held()
+                    for op in group:
+                        label = _build_agent_step_label(op.name, op.args)
+                        if op.reused:
+                            label += " (vorhandenes Ergebnis)"
+                        elif op.skipped:
+                            label += " (Wiederholung gestoppt)"
+                        agent_steps.append({
+                            "id": f"step-{len(agent_steps)}", "label": label,
+                            "status": ("done" if op.reused else "error") if op.skipped else "running",
+                        })
+                    if any(not op.skipped for op in group):
+                        yield f"data: {json.dumps({'type': 'agent_steps', 'items': agent_steps})}\n\n"
+                        _check_lock_held()
+                        await _race_with_lock_lost(run.execute(group, invoke), lock_lost_event)
+                        _check_lock_held()
+                    for item, op in zip(agent_steps[-len(group):], group):
+                        item["status"] = "error" if op.failed else "done"
                     yield f"data: {json.dumps({'type': 'agent_steps', 'items': agent_steps})}\n\n"
 
-                    tool_call = ToolCall(tool_name=tool_name, parameters=arguments, raw_text="", confidence=1.0)
-                    try:
-                        tool_result = await _race_with_lock_lost(
-                            tool_executor.execute(tool_call, user_id or 0, session_id=session_id,
-                                                  user_message=message, custom_instructions=custom_instructions),
-                            lock_lost_event
-                        )
-                    except SessionLockLostError:
-                        raise
-                    except Exception as e:
-                        logger.error(f"Agent tool execution failed: {tool_name}: {e}")
-                        tool_result = {"success": False, "error": str(e)}
-
-                    _check_lock_held()
-
-                    agent_steps[-1]["status"] = "done" if tool_result.get("success") else "error"
-                    yield f"data: {json.dumps({'type': 'agent_steps', 'items': agent_steps})}\n\n"
-
-                    for event in tool_result_events(tool_name, tool_result, session_id):
-                        yield event
-                    inner_result = tool_result.get("result") or {}
-                    quality.observe(tool_name, tool_result)
-                    if tool_result.get("success") and inner_result.get("type") == "tasks":
-                        if event := response_state.update_tasks(inner_result.get("items", [])):
+                    for op in group:
+                        tc, tool_name, tool_result = op.call, op.name, op.result
+                        for event in tool_result_events(tool_name, tool_result, session_id):
                             yield event
-                        if response_state.tasks:
-                            note_visible_checklist(messages)
+                        inner_result = tool_result.get("result") or {}
+                        quality.observe(tool_name, tool_result)
+                        if tool_result.get("success") and inner_result.get("type") == "tasks":
+                            if event := response_state.update_tasks(inner_result.get("items", [])):
+                                yield event
+                            if response_state.tasks:
+                                note_visible_checklist(messages)
 
-                    tool_message = {"role": "tool", "content": json.dumps(tool_result)}
-                    if tc.get("id"):
-                        tool_message["tool_call_id"] = tc["id"]
-                    messages.append(tool_message)
+                        tool_message = {"role": "tool", "content": json.dumps(tool_result)}
+                        if tc.get("id"):
+                            tool_message["tool_call_id"] = tc["id"]
+                        messages.append(tool_message)
 
+                if run.executions == previous_count:
+                    offered = run.remaining_reads(iteration_tools)
                 if event := publish(round_text.finish(response_state.tasks, terminal=False)):
                     yield event
                 continue
 
             # Authenticated chat expects a visible final answer. Tool success
             # and text emitted before a tool call do not satisfy that contract.
+            if not turn_tool_calls and not round_text.raw.strip() and iteration + 1 < max_rounds:
+                pending = run.recover_empty(iteration_tools, messages)
+                if pending:
+                    offered = pending
+                    continue
             if turn_tool_calls or not round_text.raw.strip():
                 yield _answer_error("empty_response")
                 return

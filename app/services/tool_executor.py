@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from sqlalchemy import text
 
 from core.database import SessionLocal
+from services.tool_run import READS
 from liara_engine.actions.local_reply import local_reply
 from liara_engine.actions.note_intent import note_details, note_intent
 from services.tool_registry import get_tool_registry, ToolDefinition
@@ -130,10 +131,11 @@ class ToolExecutor(SearchToolsMixin):
         validation_error = self._validate_parameters(tool_call, tool_def)
         if validation_error:
             logger.warning("Tool validation failed for '%s': %s (parameters: %s)", tool_call.tool_name, validation_error, tool_call.parameters)
-            return self._error_result(
-                tool_call.tool_name,
-                validation_error
-            )
+            return {
+                **self._error_result(tool_call.tool_name, validation_error),
+                "parameter_error": True,
+                "hint": "Nur das ungültige Argument anhand der Nutzervorgaben korrigieren. Fehlende Angaben erfragen.",
+            }
 
         if tool_def.name in WORKSPACE_AGENT_TOOLS and session_id is None:
             logger.warning("Workspace tool '%s' called without active session_id", tool_call.tool_name)
@@ -296,6 +298,11 @@ class ToolExecutor(SearchToolsMixin):
             return self._execute_workspace_propose_dependency(user_id, session_id, parameters)
 
         # 📅 Productivity & Memory Tools (Notes, Tasks, Calendar, 4D Memory)
+        if tool_def.name in READS:
+            # Each worker opens and closes its own database session.
+            return await asyncio.to_thread(
+                execute_productivity_tool, tool_def.name, user_id, parameters, session_id=session_id
+            )
         prod_res = execute_productivity_tool(tool_def.name, user_id, parameters, session_id=session_id)
         if prod_res is not None:
             return prod_res

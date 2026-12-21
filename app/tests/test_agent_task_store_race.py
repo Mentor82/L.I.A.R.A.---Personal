@@ -122,6 +122,16 @@ class TestAgentTaskStoreRace(unittest.TestCase):
         self.assertTrue(final_state["cancel_requested"], "cancel_requested must NOT be overwritten by step updates!")
         self.assertTrue(store.is_cancel_requested("task_race"))
 
+    def test_late_cancel_never_hides_terminal_status(self):
+        store.create_task("late", "research", "Read", user_id=1, session_id=3)
+        store.request_cancel("late")
+        store.update_task("late", status="running")
+        self.assertEqual(store.get_task("late")["status"], "cancelling")
+        for status in ("cancelled", "done", "paused", "error"):
+            store.update_task("late", status=status)
+            store.request_cancel("late")
+            self.assertEqual(store.get_task("late")["status"], status)
+
     def test_event_stream_append_and_read(self):
         store.append_event("task_stream", {"event": "step", "data": {"step": 1}})
         store.append_event("task_stream", {"event": "done", "data": {"answer": "OK"}})

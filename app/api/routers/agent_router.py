@@ -47,11 +47,9 @@ class AgentRunRequest(BaseModel):
     session_id: Optional[int] = None
     model: Optional[str] = None
     max_steps: Optional[int] = 12
-    # Nur True, wenn der Nutzer explizit einen zuvor an max_steps
-    # ausgelaufenen Lauf fortsetzen will (siehe base_agent.py run()) - nie
-    # automatisch anhand des Task-Texts geraten, sonst würde ein neuer,
-    # unabhängiger Task versehentlich mit altem Kontext vermischt.
+    # Only an explicit resume may load a previous checkpoint.
     resume: bool = False
+    resume_id: Optional[str] = None
 
 
 class AgentTaskStatus(BaseModel):
@@ -82,7 +80,8 @@ async def _run_agent_task_worker(
     task_prompt: str,
     user_id: int,
     session_id: Optional[int],
-    resume: bool = False
+    resume: bool = False,
+    resume_id: Optional[str] = None,
 ):
     async def event_callback(event: Dict[str, Any]):
         timestamp = datetime.now(timezone.utc).isoformat()
@@ -112,7 +111,7 @@ async def _run_agent_task_worker(
             session_id=session_id,
             callback=event_callback,
             is_cancelled=is_cancelled,
-            resume=resume
+            resume=resume, resume_id=resume_id,
         )
 
         finished_at = datetime.now(timezone.utc).isoformat()
@@ -192,7 +191,7 @@ async def start_agent_task(
     # request (same as before), only the STATE is now cross-worker-visible
     # via Redis. _BACKGROUND_TASKS just prevents GC of the running task.
     async_task = asyncio.create_task(
-        _run_agent_task_worker(task_id, agent, req.task, user.id, req.session_id, resume=req.resume)
+        _run_agent_task_worker(task_id, agent, req.task, user.id, req.session_id, resume=req.resume, resume_id=req.resume_id)
     )
     _BACKGROUND_TASKS.add(async_task)
     async_task.add_done_callback(_BACKGROUND_TASKS.discard)
@@ -253,7 +252,12 @@ async def stream_task_events(
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
         current = await asyncio.to_thread(agent_task_store.get_task, task_id)
-        if current is None or current["status"] in ("done", "error", "cancelled"):
+        if current is None:
+            return
+        if current["status"] in ("done", "error", "cancelled", "paused"):
+            # A terminal event may have arrived between the replay and status read.
+            for _, event in await asyncio.to_thread(agent_task_store.read_new_events, task_id, last_id, 100):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             return
 
         while True:
@@ -307,8 +311,8 @@ def cancel_task(
     if task_entry["status"] not in ("pending", "running"):
         return {"success": False, "message": "Task läuft nicht mehr."}
 
-    agent_task_store.request_cancel(task_id)
-    agent_task_store.update_task(task_id, status="cancelling")
+    if not agent_task_store.request_cancel(task_id):
+        return {"success": False, "message": "Task nicht mehr verfügbar."}
     now_iso = datetime.now(timezone.utc).isoformat()
     agent_task_store.append_event(
         task_id,

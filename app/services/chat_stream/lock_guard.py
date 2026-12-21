@@ -168,28 +168,19 @@ async def _race_with_lock_lost(coro_or_future, lock_lost_event: Optional[asyncio
     if lock_lost_event is None:
         return await coro_or_future
 
-    if lock_lost_event.is_set():
-        raise SessionLockLostError("Sitzungskoordination wurde unterbrochen (Lease-Verlust).")
-
     op_task = asyncio.ensure_future(coro_or_future)
     lost_task = asyncio.ensure_future(lock_lost_event.wait())
-
-    done, pending = await asyncio.wait(
-        {op_task, lost_task},
-        return_when=asyncio.FIRST_COMPLETED
-    )
-
-    for p in pending:
-        p.cancel()
-        try:
-            await p
-        except (asyncio.CancelledError, Exception):
-            pass
-
-    if lost_task in done:
-        raise SessionLockLostError("Sitzungskoordination wurde während der Operation unterbrochen (Lease-Verlust).")
-
-    return await op_task
+    try:
+        if not lock_lost_event.is_set():
+            await asyncio.wait({op_task, lost_task}, return_when=asyncio.FIRST_COMPLETED)
+        if lock_lost_event.is_set():
+            raise SessionLockLostError("Sitzungskoordination wurde während der Operation unterbrochen (Lease-Verlust).")
+        return await op_task
+    finally:
+        for task in (op_task, lost_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(op_task, lost_task, return_exceptions=True)
 
 
 async def _with_lock_lost_guard(async_iterable, lock_lost_event: Optional[asyncio.Event]):
@@ -203,32 +194,10 @@ async def _with_lock_lost_guard(async_iterable, lock_lost_event: Optional[asynci
 
     iterator = async_iterable.__aiter__()
     while True:
-        if lock_lost_event.is_set():
-            raise SessionLockLostError("Sitzungskoordination wurde während des Streamings unterbrochen (Lease-Verlust).")
-
-        next_task = asyncio.ensure_future(iterator.__anext__())
-        lost_task = asyncio.ensure_future(lock_lost_event.wait())
-
-        done, pending = await asyncio.wait(
-            {next_task, lost_task},
-            return_when=asyncio.FIRST_COMPLETED
-        )
-
-        for p in pending:
-            p.cancel()
-            try:
-                await p
-            except (asyncio.CancelledError, Exception):
-                pass
-
-        if lost_task in done:
-            raise SessionLockLostError("Sitzungskoordination wurde während des Streamings unterbrochen (Lease-Verlust).")
-
         try:
-            item = await next_task
+            item = await _race_with_lock_lost(iterator.__anext__(), lock_lost_event)
         except StopAsyncIteration:
             break
-
         yield item
 
 

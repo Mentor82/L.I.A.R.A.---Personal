@@ -65,6 +65,10 @@ class LinepUnavailableError(Exception):
     """Raised when the LiNeP transport fails or the runtime reports a failure mid-stream."""
 
 
+class LinepEmptyResponseError(LinepUnavailableError):
+    """Completed normally but supplied neither text nor tool calls."""
+
+
 class LinepOutputLimitError(LinepUnavailableError):
     """The provider stopped generation at its output limit."""
 
@@ -263,7 +267,7 @@ class LinepChatProvider:
         message = self.chat_message_sync(model, messages, max_tokens, temperature)
         text = message["content"].strip()
         if not text:
-            raise LinepUnavailableError("LiNeP runtime returned an empty response")
+            raise LinepEmptyResponseError("LiNeP runtime returned an empty response")
         return text
 
     @staticmethod
@@ -347,7 +351,7 @@ class LinepChatProvider:
         if not completed:
             raise LinepUnavailableError("LiNeP stream ended without completion")
         if not parts and not tool_calls:
-            raise LinepUnavailableError("LiNeP runtime returned an empty response")
+            raise LinepEmptyResponseError("LiNeP runtime returned an empty response")
         return {
             "role": "assistant", "content": "".join(parts),
             "thinking": "".join(thinking), "tool_calls": tool_calls,
