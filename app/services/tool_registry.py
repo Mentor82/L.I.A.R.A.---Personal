@@ -327,7 +327,8 @@ class ToolRegistry:
                 lines.append(f"  ⚠️ Erfordert User-Zustimmung")
             lines.append("")
         
-        lines.append("Um ein Tool zu verwenden, antworte mit:")
+        lines.append("Für einen Aufruf antworte ausschließlich mit einem einzelnen Block ohne Begleittext. "
+                     "Setze Beispiele in einen Markdown-Codeblock. Aufrufformat:")
         lines.append("<tool_call>")
         lines.append("{")
         lines.append('  "tool": "tool_name",')

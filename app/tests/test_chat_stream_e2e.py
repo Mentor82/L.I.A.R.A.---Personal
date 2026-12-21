@@ -184,7 +184,7 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
         Turn 2 passes that history into subsequent LLM calls.
         """
         tool_call_payload = {
-            "name": "web_search",
+            "name": "wikipedia_search",
             "arguments": {"query": "Liara Python architecture"}
         }
 
@@ -412,8 +412,8 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
         and the model does not execute unconsented actions.
         """
         tool_call_payload = {
-            "name": "workspace_run_command",
-            "arguments": {"command": "rm -rf /tmp/test"}
+            "name": "workspace_read_file",
+            "arguments": {"path": "test.txt"}
         }
 
         turn_chunks_iter1 = [
@@ -460,7 +460,7 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
 
             events = []
             generator = stream_ollama_response(
-                message="Lösche das Verzeichnis",
+                message="Lies die Datei test.txt",
                 model="gpt-oss:20b-cloud",
                 session_id=400,
                 user_id=1,

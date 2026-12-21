@@ -130,7 +130,7 @@ async def test_explicit_model_is_still_routed_via_cluster(cluster):
 
 @pytest.mark.asyncio
 async def test_cancellation_between_tool_calls_stops_execution(cluster):
-    cluster.chat_message_sync.return_value = {"content": "", "tool_calls": [CALL, CALL]}
+    cluster.chat_message_sync.return_value = {"content": "", "tool_calls": [CALL, dict(CALL, id="call-2")]}
     agent = make_agent()
     agent.execute_tool = AsyncMock(return_value=5)
     # Before model, before first tool, before second tool.

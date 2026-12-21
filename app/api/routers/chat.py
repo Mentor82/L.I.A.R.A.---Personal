@@ -37,7 +37,7 @@ from core.database import get_db_context, get_db
 from core.dependencies import require_active_user
 from api.models.base_models import User
 from services.config_service import get_config_service
-from services.tool_registry import get_tool_registry
+from services.tool_registry import CHAT_DELEGATION_EXCLUDED_TOOLS, get_tool_registry
 from services.tool_parser import get_tool_parser
 from services.tool_executor import get_tool_executor
 from services.image_generation import get_image_generation_service
@@ -145,33 +145,27 @@ Freundlich, wissbegierig und hilfsbereit – ich wachse mit jedem Gespräch.
 Ich unterstütze dich gerne bei deinen Aufgaben und Fragen!"""
 
 
-async def _execute_tool_call_if_needed(response_text: str, user_id: int, user_message: str) -> tuple[str, Optional[Dict]]:
+async def _execute_tool_call_if_needed(
+    response_text: str, user_id: int, user_message: str, offered: frozenset[str]
+) -> tuple[str, Optional[Dict]]:
     """
     Prüft ob Response einen Tool-Call enthält und führt ihn aus.
 
     Returns:
         (updated_response, tool_result)
     """
-    tool_parser = get_tool_parser()
-
-    # Prüfe auf Tool-Call
-    if not tool_parser.contains_tool_call(response_text):
-        return response_text, None
-
-    # Extrahiere Tool-Call
-    tool_call = tool_parser.extract_tool_call(response_text)
+    tool_call = get_tool_parser().extract_tool_call(response_text)
     if not tool_call:
         return response_text, None
+    if tool_call.tool_name not in offered:
+        return "", {"success": False, "error": "Werkzeug für diese Anfrage nicht angeboten."}
 
     # Führe Tool aus - ToolExecutor verwaltet seine eigenen, kurzlebigen
     # DB-Sessions selbst (issue #13 item 6), braucht keine von hier.
     tool_executor = get_tool_executor()
     tool_result = await tool_executor.execute(tool_call, user_id, user_message=user_message)
     
-    # Entferne Tool-Call aus Response
-    cleaned_response = tool_parser.remove_tool_calls(response_text)
-    
-    return cleaned_response, tool_result
+    return "", tool_result
 
 
 def _get_tool_aware_system_prompt() -> str:
@@ -179,7 +173,7 @@ def _get_tool_aware_system_prompt() -> str:
     Erstellt Tool-aware System-Prompt mit Tool-Definitionen
     """
     registry = get_tool_registry()
-    tool_descriptions = registry.get_tool_descriptions_for_llm()
+    tool_descriptions = registry.get_tool_descriptions_for_llm(exclude=CHAT_DELEGATION_EXCLUDED_TOOLS)
     
     return f"""
 {tool_descriptions}
@@ -786,6 +780,10 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         followup = continuation(request.message, history)
         review = reply_review(request.message, interaction_type, followup)
         no_tools = review is not None or (followup is not None and followup.text_only)
+        offered = frozenset() if no_tools else frozenset(
+            tool.name for tool in get_tool_registry().list_tools()
+            if tool.name not in CHAT_DELEGATION_EXCLUDED_TOOLS
+        )
         tool_system_prompt = "" if no_tools else _get_tool_aware_system_prompt()
 
         # Kombiniere: Global Prompt (falls vorhanden) + User Context + Time + Mood + Tools
@@ -878,16 +876,26 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         # Prüfe auf Tool-Call und führe aus
         tool_result = None
         if not no_tools:
-            response_text, tool_result = await _execute_tool_call_if_needed(response_text, current_user.id, request.message)
-        
-        # Falls Tool verwendet: Zweite LLM-Anfrage mit Tool-Result
-        if tool_result:
-            tool_result_context = context_with_mood + "\n\n" + _format_tool_result_for_llm(tool_result)
-            response_text = ask_liara(
-                message=request.message,
-                context=tool_result_context,
-                custom_system_prompt=combined_prompt
+            response_text, tool_result = await _execute_tool_call_if_needed(
+                response_text, current_user.id, request.message, offered
             )
+        
+        # The second pass is terminal. Do not offer the same XML protocol again.
+        if tool_result:
+            final_prompt = combined_prompt.replace(tool_system_prompt, "") + (
+                "\n\nDer Werkzeugschritt ist beendet. Nutze das Ergebnis als Daten und beantworte "
+                "die ursprüngliche Frage direkt. Keine weiteren Aufrufe oder XML-Blöcke."
+            )
+            response_text = ask_liara(
+                message="Werkzeugergebnis:\n" + _format_tool_result_for_llm(tool_result),
+                context=context_with_mood + "\n\nUrsprüngliche Frage:\n" + request.message,
+                custom_system_prompt=final_prompt,
+            )
+            if get_tool_parser().contains_tool_call(response_text):
+                if tool_result.get("success") and tool_result.get("tool") == "get_current_time":
+                    response_text = _format_tool_result_for_llm(tool_result)
+                else:
+                    response_text = "Keine abschließende Antwort erhalten. Bitte prüfe den Werkzeugstatus."
         
         if review:
             response_text = review.check(response_text)

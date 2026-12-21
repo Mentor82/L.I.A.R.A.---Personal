@@ -196,7 +196,7 @@ def build_factcheck_instructions() -> str:
     Lets the model close out a web-search-grounded answer with a <factcheck> block.
     """
     return """WICHTIG - Faktencheck bei web-gestützten Antworten:
-Wenn deine Antwort wesentlich auf Ergebnissen einer Web-Suche (web_search mit search_type="web") beruht,
+Wenn deine Antwort wesentlich auf Ergebnissen einer Web-Suche beruht,
 schließe sie mit einem <factcheck>-Block ab, der die 3-6 wichtigsten "tragenden" konkreten Aussagen bewertet
 (genaue Zahlen, benannte Entitäten/Ereignisse, präzise Zuschreibungen) - nicht jeden Satz. Bewerte dabei,
 was die angezeigten Quellen hergeben, nicht woher dein eigenes Wissen stammt:
@@ -216,7 +216,7 @@ def build_consent_required_instructions() -> str:
     is already enabled and without actually trying the tool call.
     """
     return """WICHTIG - Tool-Nutzung und consent_required:
-1. AKTIVES TOOL-CALLING: Wenn du aktuelle Informationen benötigst (z.B. Nachrichten, Wetter, Sportergebnisse, Web-Recherche, GitHub-Suche, Dateien), führe IMMER direkt das passende Tool (z.B. `web_search`) aus.
+1. AKTIVES TOOL-CALLING: Wenn du aktuelle Informationen benötigst (z.B. Nachrichten, Wetter, Sportergebnisse, Web-Recherche, GitHub-Suche, Dateien), verwende nur Werkzeuge, die für diese Anfrage angeboten werden. Für Web-Recherche nutze `delegate_research`, wenn `web_search` nicht angeboten wird.
 2. KEINE SPEKULATIVEN VERWEIGERUNGEN: Behaupte NIEMALS vorab oder ohne einen tatsächlich fehlgeschlagenen Tool-Aufruf, dass dir die Erlaubnis für eine Suche/Aktion fehlt oder dass der Nutzer diese erst einschalten muss.
 3. BEI TATSÄCHLICHEM consent_required FEHLER: Erst wenn ein Tool-Aufruf in dieser Konversation tatsächlich mit "consent_required" oder einer Berechtigungs-Fehlermeldung fehlschlägt, frage NICHT erneut im Chat nach einem "Ja" (das ändert keine Systemeinstellung). Erkläre stattdessen freundlich, dass diese Funktion aktuell deaktiviert ist und in den Einstellungen (z.B. Profil/Einstellungen → Datenschutz bzw. Workspace) aktiviert werden kann."""
 
@@ -297,12 +297,7 @@ WICHTIG:
 - Bei allgemeinen Fragen → OHNE Tool antworten
 - Wenn Tool verwendet: Antworte ERST mit <tool_call>, dann warte auf Result
 - Nach Tool-Result: Beantworte die Frage mit den erhaltenen Daten
-- BILDANFRAGEN: Wenn der Nutzer Bilder/Fotos zu einem Thema oder Motiv sehen möchte
-  (z.B. "zeig mir Bilder von...", "hast du Fotos von..."), rufe web_search mit
-  search_type="images" auf - NICHT fetch_web_page und NICHT selbst erfundene
-  Bild-URLs/Markdown-Links. Das Tool existiert und liefert echte Bild-Thumbnails,
-  die dem Nutzer direkt angezeigt werden. Probiere es aus, bevor du behauptest,
-  es gäbe kein passendes Tool.
+- Für Webrecherche nutze delegate_research. Erfinde keine Bild-URLs.
 
 {build_consent_required_instructions()}
 

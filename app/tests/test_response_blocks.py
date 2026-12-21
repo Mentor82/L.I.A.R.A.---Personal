@@ -35,5 +35,5 @@ async def test_split_blocks_and_buffered_suffix(linep, width):
     assert facts["items"][0]["label"] == "Aussage"
     assert artifact["title"] == "Liste"
     assert artifact["content"] == "Inhalt"
-    assert "".join(content) == ("StartEnde" if linep else "Start" + tool + "Ende")
-    assert calls == ([{"function": {"name": "lookup", "arguments": {"id": 3}}}] if linep else [])
+    assert "".join(content) == "Start" + tool + "Ende"
+    assert calls == []  # Embedded examples are ordinary text.

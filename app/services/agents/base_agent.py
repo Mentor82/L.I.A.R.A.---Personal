@@ -16,6 +16,7 @@ from services.ollama_capabilities import model_supports_tools
 from services.workspace_artifacts import save_artifact
 from services.cluster_info import cluster_configured
 from services.linep_provider import get_linep_provider
+from services.tool_dispatch import ToolDispatch
 
 logger = logging.getLogger(__name__)
 
@@ -148,17 +149,23 @@ class BaseAgent:
         thought = thought_match.group(1).strip() if thought_match else ""
 
         # Tool Call suchen
-        tool_match = re.search(r"<tool_call>\s*({.*?})\s*</tool_call>", text, re.DOTALL)
+        tool_match = re.fullmatch(
+            r"\s*(?:Gedanke:[^\n<]*\n\s*)?<tool_call>\s*({.*?})\s*</tool_call>\s*", text, re.DOTALL
+        )
         if tool_match:
             try:
                 call_json = json.loads(tool_match.group(1))
+                if (not isinstance(call_json.get("name"), str)
+                        or not isinstance(call_json.get("arguments", {}), dict)
+                        or call_json.keys() - {"name", "arguments"}):
+                    raise ValueError("Ungültiges Aufrufformat")
                 return {
                     "type": "tool_call",
                     "thought": thought,
                     "tool_name": call_json.get("name"),
                     "arguments": call_json.get("arguments", {})
                 }
-            except json.JSONDecodeError as e:
+            except (ValueError, RecursionError) as e:
                 return {
                     "type": "parse_error",
                     "thought": thought,
@@ -322,6 +329,8 @@ class BaseAgent:
         step = 0
         history_log = []
 
+        dispatch = ToolDispatch()
+        offered = frozenset(self.tools)
         while step < self.max_steps:
             step += 1
 
@@ -359,6 +368,7 @@ class BaseAgent:
             # LLM anfragen
             try:
                 message = await self.call_llm(messages, tools=native_tools_schema)
+                native_tool_calls = dispatch.prepare(message.get("tool_calls"), native_tools_schema)
             except Exception as e:
                 await emit("error", {"error": str(e), "step": step})
                 return {
@@ -370,7 +380,6 @@ class BaseAgent:
 
             if use_native_tools:
                 content = (message.get("content") or "").strip()
-                native_tool_calls = message.get("tool_calls") or []
 
                 if content:
                     await emit("thought", {"thought": content, "step": step})
@@ -425,6 +434,8 @@ class BaseAgent:
             # --- Prompt-based <tool_call>/<final_answer> convention (models without native tool support) ---
             raw_response = message.get("content", "")
             parsed = self._parse_llm_response(raw_response)
+            if parsed["type"] == "tool_call" and parsed["tool_name"] not in offered:
+                parsed = {"type": "parse_error", "error": "Werkzeug für diesen Agenten nicht angeboten."}
             parsed["step"] = step
             history_log.append(parsed)
 

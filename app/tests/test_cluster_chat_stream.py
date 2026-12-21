@@ -34,7 +34,7 @@ def stream_environment():
 @pytest.mark.asyncio
 async def test_authenticated_structured_tool_roundtrip_sse(stream_environment):
     requests = []
-    call = {"id": "lookup-1", "function": {"name": "web_search", "arguments": {"query": "test"}}}
+    call = {"id": "lookup-1", "function": {"name": "wikipedia_search", "arguments": {"query": "test"}}}
 
     async def stream(model, messages, max_tokens, temperature, tools=None):
         requests.append(deepcopy((model, messages, temperature, tools)))

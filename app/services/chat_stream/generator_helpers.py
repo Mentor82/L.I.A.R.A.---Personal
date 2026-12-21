@@ -10,7 +10,6 @@ import asyncio
 from typing import List, Dict, Optional
 
 from services.prompt_builder import _format_tool_result_for_llm, _get_tool_aware_system_prompt
-from services.tool_parser import get_tool_parser
 from services.workspace_artifact_splitter import parse_workspace_artifact
 from services.workspace_artifacts import save_artifact
 
@@ -63,13 +62,6 @@ def _flatten_messages_for_linep(messages: List[Dict], include_tools: bool) -> st
             parts.append(f"User: {content}")
     parts.append("Assistant:")
     return "\n\n".join(parts)
-
-
-def _append_linep_tool_call(turn_tool_calls: List[Dict], raw_block: str) -> None:
-    """Parses a completed <tool_call> block from LiNeP."""
-    parsed = get_tool_parser().extract_tool_call(f"<tool_call>{raw_block}</tool_call>")
-    if parsed:
-        turn_tool_calls.append({"function": {"name": parsed.tool_name, "arguments": parsed.parameters}})
 
 
 async def _handle_workspace_artifact_blocks(raw_blocks: List[str], user_id: Optional[int], session_id: Optional[int]):
@@ -151,6 +143,7 @@ OUTPUT_LIMIT_MESSAGE = (
 
 def _answer_error(reason):
     messages = {
+        "invalid_tool_call": "Werkzeugaufruf nicht zulässig, ungültig oder bereits verarbeitet.",
         "duplicate_turn": "Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu.",
         "persistence": "Die Antwort konnte nicht gespeichert werden.",
         "empty_response": "Keine abschließende Antwort erhalten. Bereits ausgeführte Aktionen bitte prüfen.",

@@ -25,7 +25,8 @@ from services.cluster_info import cluster_configured
 from services.ollama_capabilities import model_supports_tools, get_model_num_predict
 from liara_engine.actions.local_reply import local_reply
 from services.tool_executor import get_tool_executor
-from services.tool_parser import ToolCall, get_tool_parser
+from services.tool_parser import ToolCall
+from services.tool_dispatch import InvalidToolCall, ToolDispatch
 
 from services.chat_stream.lock_guard import (
     SessionLockLostError,
@@ -309,6 +310,7 @@ async def stream_ollama_response(
         for event in web_search_events(web_search_intent, web_search_type, web_search_data, web_search_risk_score):
             yield event
 
+        dispatch = ToolDispatch()
         MAX_AGENT_ITERATIONS = 3
         agent_tool_used = False
         agent_steps: List[Dict] = []
@@ -348,7 +350,7 @@ async def stream_ollama_response(
             turn_tool_calls = []
             blocks = ResponseBlocks(
                 response_state, record_content, user_id, session_id,
-                linep_calls=turn_tool_calls if transport == "linep" else None,
+                linep_calls=turn_tool_calls if transport == "linep" and iteration_tools else None,
             )
 
             if transport == "linep":
@@ -381,13 +383,6 @@ async def stream_ollama_response(
 
                 async for event in blocks.flush():
                     yield event
-
-                if not turn_tool_calls and iteration_tools:
-                    fallback_call = get_tool_parser().extract_tool_call(turn_content)
-                    if fallback_call:
-                        turn_tool_calls.append({
-                            "function": {"name": fallback_call.tool_name, "arguments": fallback_call.parameters}
-                        })
 
             else:
                 ollama_timeout = httpx_mod.Timeout(connect=10.0, read=280.0, write=10.0, pool=10.0)
@@ -438,6 +433,7 @@ async def stream_ollama_response(
             if no_tools and turn_tool_calls:
                 yield _answer_error("empty_response")
                 return
+            turn_tool_calls = dispatch.prepare(turn_tool_calls, iteration_tools)
             if turn_tool_calls and iteration < MAX_AGENT_ITERATIONS:
                 agent_tool_used = True
                 messages.append({
@@ -549,6 +545,10 @@ async def stream_ollama_response(
 
     except httpx_mod.ConnectError:
         yield f"data: {json.dumps({'type': 'error', 'error': {'error_type': 'connection_error', 'message': 'Kann nicht mit Ollama verbinden', 'timestamp': datetime.now().isoformat(), 'recoverable': True, 'suggestion': 'Prüfe ob Ollama läuft: systemctl status ollama'}})}\n\n"
+
+    except InvalidToolCall as error:
+        logger.warning("Tool dispatch rejected: %s", error)
+        yield _answer_error("invalid_tool_call")
 
     except LinepOutputLimitError:
         yield _answer_error("length")

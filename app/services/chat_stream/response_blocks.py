@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from services.chat_stream.generator_helpers import (
-    _append_linep_tool_call,
     _handle_workspace_artifact_blocks,
 )
 from services.factcheck_splitter import FactCheckBlockExtractor, parse_factcheck_items
@@ -39,18 +38,18 @@ class ResponseBlocks:
         self.record_content = record_content
         self.user_id = user_id
         self.session_id = session_id
-        self.linep_calls = linep_calls
+        self.tool_block = ToolCallBlockExtractor(linep_calls) if linep_calls is not None else None
         self.thinking = ThinkingSplitter()
         self.extractors = [
             TaskBlockExtractor(), FactCheckBlockExtractor(), WorkspaceArtifactBlockExtractor(),
         ]
-        if linep_calls is not None:
-            self.extractors.append(ToolCallBlockExtractor())
 
     async def feed(self, text: str):
         thinking, content = self.thinking.feed(text)
         if thinking:
             yield self.state.record_thinking(thinking)
+        if self.tool_block:
+            content = self.tool_block.feed(content)
         async for event in self._process(content):
             yield event
 
@@ -58,6 +57,8 @@ class ResponseBlocks:
         thinking, content = self.thinking.flush()
         if thinking:
             yield self.state.record_thinking(thinking)
+        if self.tool_block:
+            content = self.tool_block.feed(content) + self.tool_block.flush()
         async for event in self._process(content):
             yield event
 
@@ -84,9 +85,6 @@ class ResponseBlocks:
             elif isinstance(extractor, WorkspaceArtifactBlockExtractor):
                 async for event in _handle_workspace_artifact_blocks(blocks, self.user_id, self.session_id):
                     yield event
-            elif isinstance(extractor, ToolCallBlockExtractor):
-                for block in blocks:
-                    _append_linep_tool_call(self.linep_calls, block)
 
         if text and (event := self.record_content(text)):
             yield event
