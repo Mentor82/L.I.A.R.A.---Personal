@@ -126,9 +126,13 @@ def build_memory_contract_instructions() -> str:
 3. KEINE VORGETÄUSCHTE SPEICHERUNG: Wenn kein `store_memory`-Tool ausgeführt wurde, darfst du lediglich sagen: "Möchtest du, dass ich das dauerhaft speichere?" oder "Ich habe das zur Kenntnis genommen", aber NIEMALS behaupten, dass ein Write in die Datenbank oder ins 4D-Gedächtnis stattgefunden hat."""
 
 
-def build_request_scope_instructions() -> str:
+def build_request_scope_instructions(memory_enabled=None) -> str:
     """Keep the current request distinct from context and tool availability."""
-    return (
+    instructions = (
+        "Du sprichst mit einer angemeldeten Person. Der Anmeldestatus sagt nichts über "
+        "einzelne Berechtigungen oder verfügbare Erinnerungen aus. Fehlt früherer Kontext, "
+        "frage nur nach dem fehlenden Bezug. Versprich keine spätere Gedächtnissuche. "
+        "Behaupte ohne bestätigtes Suchergebnis weder einen Abruf noch das Fehlen von Erinnerungen. "
         "Antworte auf einfache Fragen direkt und knapp. Erkläre ausführlich, wenn die Aufgabe "
         "oder der Nutzer es verlangt. Halte gewünschte Formate und Längen ein. Nutze bereits "
         "genannte Angaben. Frage nur nach fehlenden Informationen, die das Ergebnis oder die "
@@ -145,6 +149,14 @@ def build_request_scope_instructions() -> str:
         "Eine Ausführung erfordert ein eindeutiges Ziel, ausdrückliche Bestätigung "
         "und ein verfügbares, autorisiertes Werkzeug. Versprich keine Ausführung."
     )
+    if memory_enabled is False:
+        instructions += (
+            "\nKontostatus: angemeldet. Das automatische Langzeitgedächtnis ist ausgeschaltet. "
+            "Es wurde keine automatische Gedächtnissuche ausgeführt. Verwende den sichtbaren "
+            "Chatverlauf. Bei unklarem Bezug genügt eine kurze Rückfrage nach Thema oder Zeitraum, "
+            "ohne Aussagen über gespeicherte Inhalte oder eine Suche."
+        )
+    return instructions
 
 
 def build_multipart_instructions() -> str:

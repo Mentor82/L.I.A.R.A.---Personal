@@ -448,7 +448,7 @@ Sei warmherzig, wissenschaftlich neugierig, aber nicht ausschweifend."""
         # Vereinfachter Call ohne Mood/Intent
         response_text = ask_liara(
             message=message,
-            context=guest_system_prompt,
+            custom_system_prompt=guest_system_prompt,
             model_type=ModelType.INTENT  # Kleinstes 1b Modell für schnelle Guest-Antworten
         )
         
@@ -782,15 +782,12 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
         plan = plan if not no_tools and all(c["function"]["name"] in offered for c in plan) else []
         tool_system_prompt = SUMMARY if plan else ("" if no_tools else _get_tool_aware_system_prompt())
 
-        # Kombiniere: Global Prompt (falls vorhanden) + User Context + Time + Mood + Tools
-        if global_system_prompt:
-            # Global Prompt überschreibt Default, aber User-Context wird angehängt
-            combined_prompt = f"{global_system_prompt}\n\n{personalized_context}{temporal_context}\n\n{personality_instructions_block}\n\n{tool_system_prompt}"
-        else:
-            # Fallback auf Default Prompt
-            combined_prompt = f"{LIARA_SYSTEM_PROMPT}{temporal_context}\n\n{personality_instructions_block}\n\n{tool_system_prompt}"
-        
-        combined_prompt += "\n\n" + build_request_scope_instructions()
+        base_prompt = global_system_prompt or LIARA_SYSTEM_PROMPT
+        combined_prompt = (
+            f"{base_prompt}\n\n{personalized_context}{temporal_context}\n\n"
+            f"{personality_instructions_block}\n\n{tool_system_prompt}"
+        )
+        combined_prompt += "\n\n" + build_request_scope_instructions(user_prefs.get("memory_enabled"))
         mood_modifier = MoodSystem.response_snapshot(mood_system.get_snapshot(), interaction_type, intensity)["modifier"]
         context_with_mood = f"Mood: {mood_modifier}"
         

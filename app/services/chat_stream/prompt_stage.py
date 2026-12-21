@@ -259,6 +259,7 @@ def assemble_streaming_system_prompt(
     session_id: Optional[int],
     vision_context: Optional[str] = None,
     clock_message: str = "",
+    memory_enabled: Optional[bool] = None,
 ) -> str:
     """Combines all instruction blocks into the complete system prompt."""
     prompt = f"""Du bist Liara, eine warmherzige Digitalbegleiterin.
@@ -315,7 +316,7 @@ Formatiere deine Antworten automatisch je nach Inhalt:
 {build_workspace_artifact_instructions()}
 
 11. GEDÄCHTNIS & 4D-MEMORY PLATTFORMVERTRAG:
-{build_memory_contract_instructions()}
+{build_memory_contract_instructions() if memory_enabled is not False else "Automatisches Langzeitgedächtnis deaktiviert."}
 
 12. SPEZIALISIERTE AGENTEN:
 {build_agent_roster_instructions()}
@@ -373,4 +374,4 @@ Formatiere deine Antworten automatisch je nach Inhalt:
         )
 
     # Keep the current turn's guidance together after the generic tool catalog.
-    return f"{prompt}\n\n{build_request_scope_instructions()}\n\nFür diese Antwort gilt: {mood_modifier}"
+    return f"{prompt}\n\n{build_request_scope_instructions(memory_enabled)}\n\nFür diese Antwort gilt: {mood_modifier}"

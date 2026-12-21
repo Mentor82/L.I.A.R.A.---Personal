@@ -1,7 +1,26 @@
 """Config Service - Lädt System-Konfiguration mit Fallback."""
+import re
+
 from sqlalchemy.orm import Session
 from api.models.base_models import SystemConfig
 from typing import Optional
+
+
+# Match explicit guest-role directives, not incidental mentions of guests.
+_GUEST_DIRECTIVE = re.compile(
+    r"(?:^|[.!?]\s+)[ \t>*#-]*(?:"
+    r"du (?:befindest dich|bist) im (?:gast|guest)[ -]?modus|"
+    r"bleib(?:e)? im (?:gast|guest)[ -]?modus|"
+    r"du sprichst mit einem gast|"
+    r"(?:der (?:nutzer|benutzer)|dein gesprächspartner) ist (?:ein )?gast|"
+    r"you are in guest mode|you are (?:talking|speaking) to a guest"
+    r")\b", re.IGNORECASE | re.MULTILINE,
+)
+
+
+def assigns_guest_role(prompt: Optional[str]) -> bool:
+    """Catch the legacy template even after edits to its style or line endings."""
+    return bool(prompt and _GUEST_DIRECTIVE.search(prompt))
 
 
 class ConfigService:
@@ -58,7 +77,7 @@ class ConfigService:
         config = self.get_config()
         # SQLAlchemy ORM object - attribute ist bereits Python str
         prompt: Optional[str] = config.system_prompt  # type: ignore[assignment]
-        return prompt
+        return None if assigns_guest_role(prompt) else prompt
     
     def get_default_model(self) -> str:
         """Holt Default AI Model."""

@@ -293,6 +293,7 @@ async def stream_ollama_response(
         supports_tools = use_cluster or await model_supports_tools(model)
         system_prompt = assemble_streaming_system_prompt(
             clock_message=message,
+            memory_enabled=memory_enabled,
             username=username,
             personality=personality,
             custom_instructions=custom_instructions,
