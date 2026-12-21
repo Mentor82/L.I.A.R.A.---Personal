@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     # running locally on this same machine, not a remote/dynamic cluster.
     linep_enabled: bool = False
     recall_shadow_enabled: bool = False
+    clef_shadow_enabled: bool = False
+    clef_shadow_cloud_enabled: bool = False
+    clef_shadow_revision: str = ""
+    clef_shadow_key_file: str = ""
+    clef_shadow_probe_case: str = ""
     linep_host: str = "127.0.0.1"
     linep_port: int = 11435
     linep_timeout_seconds: float = 180.0

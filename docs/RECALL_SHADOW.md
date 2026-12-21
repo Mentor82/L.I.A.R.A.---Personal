@@ -1,6 +1,83 @@
 # Recall-Gate im Shadow-Modus
 
-Der Beobachter in `app/services/recall_shadow.py` bewertet, ob ein automatischer Abruf aus **derselben Unterhaltung** sinnvoll sein könnte. Er steuert weder die Antwort noch die Werkzeugauswahl. Er lädt keine zusätzlichen Daten, speichert keine Erinnerungen und ändert weder Berechtigungen noch den Prompt. Die bisherige Kontextsuche, Korrekturen und das Speichern von Chatnachrichten laufen unverändert weiter.
+Der lokale Beobachter in `app/services/recall_shadow.py` bewertet, ob ein automatischer Abruf aus **derselben Unterhaltung** sinnvoll sein könnte. Er steuert weder die Antwort noch die Werkzeugauswahl. Er lädt keine zusätzlichen Daten, speichert keine Erinnerungen und ändert weder Berechtigungen noch den Prompt. Die bisherige Kontextsuche, Korrekturen und das Speichern von Chatnachrichten laufen unverändert weiter.
+
+## Clef als optionaler Berater
+
+Standardmäßig sind beide Clef-Schalter aus. Der Schalter `RECALL_SHADOW_ENABLED` bleibt Voraussetzung für jede Beobachtung im Chat. Bei zusätzlichem `CLEF_SHADOW_ENABLED=true` wertet der Beobachter lokal aus, ob eine Mischfrage mit Uhrzeit oder eine wiederholte historische Frage für einen Vergleich infrage kommt. Ohne bestätigte Sitzung, bei ausgeschaltetem Gedächtnis, Textfortsetzung oder ungeklärtem Ziel bleibt der Berater ausgeschlossen.
+
+Die Auswertung beeinflusst weder Prompt, Werkzeuge, Speicher noch Abruf. Sie liefert keine Entscheidung an den Chat zurück. Der Beobachter protokolliert ausschließlich Kategorien. Bei einer exakten Übereinstimmung von Nachricht und beobachtetem Verlaufsfenster mit einem synthetischen Testfall kann er eine aufgezeichnete Modellentscheidung lokal vergleichen. Andere Nachrichten erhalten keinen erfundenen Modellwert. Der Streaming-Beobachter sieht höchstens die letzten zwei Einträge. Der normale Chat lädt für diesen Zweck keine zusätzliche Historie.
+
+### Lokale Wiedergabe
+
+Vom Projektstamm aus läuft dieser Befehl ohne Netzwerk und ohne Aktivierung der Schalter.
+
+```powershell
+$env:PYTHONPATH="app"
+python -m services.clef_probe
+```
+
+Der Katalog enthält die 12 früher beratenen Referenzfälle und die 24 zusätzlichen Kontrastfälle vom 21.12.2026. Die 26 aufgezeichneten Choice-Tripel stammen aus dem damaligen Clef-Cloud-Vergleich ohne gemeldete Modellrevision. Die übrigen zehn Fälle haben keine Modellaufzeichnung. Die Wiedergabe verwendet die heutigen lokalen Regeln und ist kein neuer Modelltest. Das Format der Gate-Ereignisse bleibt v2. `rules=2.1` kennzeichnet die erweiterte Erkennung eines historischen Einschubs wie „damals für das Sommerfest beschlossen“.
+
+| Status | Bedeutung |
+| --- | --- |
+| `excluded` | Kein zulässiger Beratungsfall, beispielsweise eine reine Fortsetzung oder „Weiter?“ |
+| `no_recording` | Keine passende historische Modellantwort, etwa bei HB10 und HB11 |
+| `suggest_recall` | Konsistenter Hinweis auf eine fehlende historische Angabe, ohne Ausführung |
+| `unverified_no` | Das Modell hält den Kontext für ausreichend. Es fehlt eine unabhängige Bestätigung. Auch B04 und B05 behalten ihre bisherige Gate-Bewertung. |
+| `incomplete_scope` | Ein Pflichtteil der Mischfrage fehlt in der Einstufung, etwa bei A08 und A09 |
+| `abstain` oder `inconsistent` | Ungeklärte Bindung, Enthaltung oder widersprüchliche Angaben |
+
+### Neue synthetische Probe
+
+Nur für eine gesondert freigegebene Testumgebung. Die Probe benötigt zusätzlich `CLEF_SHADOW_CLOUD_ENABLED=true`, aktiviertes LiNeP, die signierte Trunk-Verbindung und `CLEF_SHADOW_KEY_FILE` für einen separaten Client. Sie fordert ausschließlich `task:clef-decision` mit Profil DECISION an. Im inneren SystemOne-Payload steht `clef:cloud`. Bei fehlender Route oder Ablehnung gibt es keinen zweiten Versuch über eine direkte Modell-ID, CHAT, HTTP oder den lokalen Worker.
+
+`CLEF_SHADOW_KEY_FILE` und `LINEP_SL1_KEY_FILE` erwarten jeweils einen Dateipfad. Personal liest die bisherigen Zeilen `key_id=…` und `key=…` sowie direkt das einzelne JSON-Objekt von `liara-noded client-key generate --json`. Bestehende Dateien brauchen keine Umstellung. Die menschenlesbare Konsolenausgabe und Listen mehrerer Schlüssel sind ungeeignet. Die JSON-Datei enthält das Geheimnis im Klartext und gehört außerhalb des Repositories mit Modus 0600 dem Dienstkonto. Für die Probe einen eigenen Schlüssel verwenden.
+
+Im JSON muss `key_id` eine Ganzzahl von 1 bis 65535 und `key` eine Zeichenkette mit 64 Hexadezimalzeichen sein. Falls `enabled` vorhanden ist, muss es `true` sein. Angaben wie `models` im Export vergeben keine Rechte. Die Zugriffsprüfung erfolgt auf dem Server.
+
+Vor und nach der Probe müssen der Task, das Profil und genau ein DECISION-Eintrag für `clef:cloud` mit Typ `ollama-cloud-systemone-v1` vorliegen. Für `CLEF_SHADOW_REVISION` gelten drei Fälle.
+
+* Leer oder nicht gesetzt sperrt den Verbindungsaufbau.
+* `unavailable` erlaubt bei den festen synthetischen Fällen ausdrücklich eine leere Anbieterrevision. Sobald der Anbieter eine Revision meldet, greift diese Ausnahme nicht mehr. Änderungen der Gewichte hinter einem unveränderten Alias bleiben unerkennbar.
+* Ein freigegebener Revisionswert muss exakt mit der gemeldeten Revision übereinstimmen.
+
+#### Schnittstelle zu L.I.A.R.A. OS
+
+Task-Konfiguration und Zugriffsregeln werden im OS-Projekt gepflegt. Personal erwartet auf beiden Knoten die Auflösung von `task:clef-decision` ausschließlich auf `clef:cloud` mit Klasse `cloud` und Vertrauensstufe `node`. Der separate Probenschlüssel soll nur diesen Alias anfordern dürfen. Der normale Personal-Schlüssel darf durch die Einführung des Tasks keine zusätzlichen Rechte erhalten. Das betrifft insbesondere bestehende Freigaben für `task:*`.
+
+Personal sendet ausschließlich DECISION. Eine serverseitige Beschränkung auf dieses Profil kann nur der Router durchsetzen. Eine alleinige Prüfung des angeforderten Namens genügt dafür nicht.
+
+#### Probe und Routennachweis
+
+Es gibt zwei ausdrücklich getrennt zu verwendende Testwege.
+
+- `python -m services.clef_probe --probe A05-original` prüft einen festen synthetischen Fall direkt. Ohne Freigaben endet der Befehl mit `disabled`.
+- Nur für einen isolierten Chat-Test zusätzlich `CLEF_SHADOW_PROBE_CASE` auf genau eine Katalog-ID setzen. Erst bei passender lokaler Bewertung und exakter Übereinstimmung startet im Hintergrund maximal eine Probe pro Prozesslauf. Jeder Worker oder Neustart hat ein eigenes Limit. Für ein einzelnes Experiment genau einen Worker verwenden. Die Auswahl nach dem Test löschen und den Prozess neu starten.
+
+Zum Worker gelangt ausschließlich die feste Fall-ID. Der Modell-Payload wird aus den eingebauten synthetischen Texten und drei Choice-Fragen erzeugt. Die ID, echte Chatfelder, Anhänge, Toolergebnisse und Nutzerkennungen werden nicht übernommen. Die Fragen unterscheiden zusätzlichen Abrufbedarf, Zeitbezug und inhaltliche Deckung. Die tatsächliche Bindung und die Erlaubnis bleiben lokal. Der Transport prüft die Ankündigung vor und nach dem Aufruf sowie die Ereignisfolge, Modell-ID und Antwortwerte. Bei Ablauf des Sekundenbudgets wird das Ergebnis verworfen. Ein Abbruch garantiert keine Stornierung beim Anbieter. Es gibt keinen automatischen Wiederholungsversuch. Konfiguration wird beim Prozessstart geladen. Abschalten über die Schalter und Neustart.
+
+Eine ausgewertete Probe protokolliert den geprüften Antwortnamen, den Deskriptortyp, den Revisionsstatus und zufällige Stream-Nummern. Die tatsächliche Auflösung lässt sich separat mit dem Routingprotokoll des ausführenden Knotens vergleichen. Im Projektstamm mit den beiden Nummern aus der Probe und der erwarteten numerischen Schlüssel-ID ausführen (Bash).
+
+```bash
+python scripts/verify_clef_route.py "$request_id" "$execution_id" "$key_id" < /var/log/liara/linep-routing.jsonl
+```
+
+Der Prüfer erwartet für Output 0 ein eindeutiges Paar aus Dispatch und erfolgreichem Abschluss mit demselben Client und aufgelöstem Modell. Er prüft unter anderem Profil 5, Task und Ollama-Cloud-Runtime. Bei fehlenden oder widersprüchlichen Belegen endet er mit Fehlerstatus. `route=verified` bestätigt nur die Route laut Protokoll. Die Modellrevision bleibt bei leerem Deskriptor unbekannt.
+
+## Gemeinsamer Schnittstellentest mit L.I.A.R.A. OS
+
+Der [pytest-Test](../app/tests/test_clef_contract.py) prüft beide Schlüsselformate in eigenen signierten Sitzungen. Er benötigt das Python-SDK `linep.v0_2` mit SL1 und DECISION, Rust mit Cargo und einen vertrauenswürdigen lokalen OS-Checkout mit dem Clef-Task aus PR #241. Im Personal-Projektstamm ausführen und den Pfad bei Bedarf anpassen.
+
+```powershell
+# Pfad zu einem Checkout von OS-main ab Merge 3c9875a
+$env:LIARA_OS_ROOT = "C:\Pfad\zum\OS-Checkout"
+python -m pytest -q app/tests/test_linep_keys.py app/tests/test_clef_contract.py --basetemp=".pytest_cache/contract-$([guid]::NewGuid())"
+```
+
+Ohne `LIARA_OS_ROOT` überspringt pytest diesen Test. Bei gesetztem Pfad führen fehlende Voraussetzungen oder eine unpassende Registry zu einem Fehler. Cargo baut den Router offline in einer temporären Kopie mit einem [lokalen Testmodul](../app/tests/clef_contract.rs). Die Task-Regeln stammen aus der OS-Registry. Alle Verbindungen bleiben auf `127.0.0.1`. Der Test verwendet nur einen synthetischen Schlüssel.
+
+Der Test prüft UDP-Lease, signierte TCP-Sitzung, die Modellankündigung mit leerer Revision, die Auflösung von `task:clef-decision`, den unveränderten Inhalt von A05-original und die Antwortauswertung. Die lokale Test-Runtime liefert eine feste JSON-Antwort mit vier Ereignissen auf Output 0. Zum Schluss prüft Personal die vom Router erzeugten Protokolle mit der erwarteten und einer falschen Schlüssel-ID. Der Test trifft keine Aussage über produktive ACLs, die Erreichbarkeit des Anbieters oder die Modellqualität.
 
 ## Offline prüfen
 
@@ -9,19 +86,37 @@ Im Projektstamm in PowerShell mit der Python-Umgebung des Projekts ausführen. D
 ```powershell
 $env:PYTHONPATH = "app"
 $env:DATABASE_URL = "sqlite:///test-local-chat.db"
-python -m pytest -q app/tests/test_recall_shadow.py --log-cli-level=INFO --basetemp=".pytest_cache/recall-$([guid]::NewGuid())"
+python -m pytest -q app/tests/test_recall_regression.py app/tests/test_recall_shadow.py app/tests/test_clef_shadow.py --log-cli-level=INFO --basetemp=".pytest_cache/recall-$([guid]::NewGuid())"
 ```
 
 Der Schalter `RECALL_SHADOW_ENABLED` ist standardmäßig `false`. Für eine lokale Beobachtung mit Testdaten vor dem Start des jeweiligen Backendprozesses auf `true` setzen. Das bestehende Python-Logging muss für `services.recall_shadow` die Stufe INFO ausgeben. Zum Ausschalten auf `false` setzen und den Prozess neu starten. Normaler Chat und Streaming können in verschiedenen Prozessen laufen.
+
+## Regressionstest-Suite
+
+Die Referenzfälle in `app/tests/test_recall_regression.py` legen die erwarteten Entscheidungen unabhängig von der Implementierung fest. Die IDs lassen sich mit pytest einzeln auswählen, etwa mit `-k A05`. Sie prüfen synthetische Eingaben ohne Modellaufrufe.
+
+| Gruppe | Prüffrage | Erwartung |
+| --- | --- | --- |
+| A | Geht es ausschließlich um die aktuelle Uhrzeit? | Nur eindeutige Einzelfragen sind `direct`. Mischfragen bleiben offen, auch wenn ein Verlauf vorhanden ist. |
+| B | Belegt eine wiederholte Frage, dass die Antwort bereits ausreicht? | Eine identische Nutzerfrage bleibt ein Kandidat. Textgleichheit belegt weder eine erfolgreiche Antwort noch einen technischen Retry. |
+| C | Liegt eine verwendbare Vorlage vor? | Die reine Textfortsetzung schließt neuen Recall aus. Nur eine nicht leere letzte Assistenzantwort aus einer bestätigten Sitzung zählt als Vorlage. |
+| Berechtigungen | Was passiert bei ausgeschaltetem Gedächtnis oder ungeklärter Sitzung? | Der Bedarf kann bestehen bleiben. Fehlende Berechtigung und unbekannter Status werden getrennt ausgewiesen. |
+
+`app/tests/test_recall_shadow.py` vergleicht zusätzlich die Chatwege mit ein- und ausgeschaltetem Beobachter. Beim Streaming bleibt die letzte unbeantwortete Nutzernachricht für die Bewertung sichtbar, selbst wenn der Generator sie vor der Antwort aus dem Verlauf entfernt.
+
+Die Suite bewertet die Entscheidung, keine Modellantworten oder Suchtreffer. Sie prüft keine Transport-IDs, Liefercursor oder Aktionsbelege. Der Beobachter plant keine Teilaufträge und kann die inhaltliche Eignung einer früheren Antwort nicht feststellen.
 
 ## Auswertung
 
 Ein möglicher synthetischer Eintrag für eine alternative Textfassung lautet
 
 ```text
-recall_shadow v=1 route=stream policy=deny need=bound_history_only reason=text_revision history=present memory=on concept_calls=1 decision_us=14
+recall_shadow v=2 route=stream policy=deny need=bound_history_only reason=text_revision history=present memory=on concept_calls=1 decision_us=14 availability=bound_present
 ```
 
+**Versionswechsel** Ab v2 werden direkte Antworten und Wiederholungen nicht mehr allein wegen ihres Inhalts als `deny` gezählt. V1 und v2 getrennt auswerten. Auch bei `allow` kann die Bedarfsprüfung eine Suche für unnötig halten.
+
+* `availability` beschreibt die Antwortvorlage. `na` bedeutet, dass keine Vorlage geprüft wurde. `bound_present` bezeichnet eine gebundene Antwort, `empty` ein leeres geladenes Fenster und `missing` ein Fenster ohne verwendbare letzte Antwort. `unknown` steht für unbekannten Verlauf oder ungeklärte Bindung, `invalid` für eine ausdrücklich ungültige Sitzung. Auch eine gebundene Antwort kann unvollständig sein.
 * `policy` beschreibt die hypothetische Zulässigkeit eines automatischen Abrufs. `deny` steht für einen Ausschluss durch Modus, deaktiviertes Gedächtnis oder ungültigen Sitzungskontext. `unknown` bedeutet fehlende Angaben. `allow` setzt aktiviertes Gedächtnis und bestätigte Sitzung voraus. Es erteilt keine Zugriffsrechte auf einzelne Quellen, andere Sitzungen, Projekte oder Werkzeuge.
 * `need` unterscheidet `direct` (direkt beantwortbar), `bound_history_only` (gebundener Verlauf), `recall_candidate` (möglicher Erinnerungsbedarf), `ambiguous` (unklarer Bezug) und `unavailable` (keine belastbare Regel oder fehlende Eingaben). `reason` nennt die auslösende Regel. Die Regeln sind überwiegend deutschsprachig. Eine wiederholte Frage mit vorangegangener Antwort ist ein Hinweis auf Gesprächsbezug, kein Nachweis eines erledigten Auftrags.
 * `history` unterscheidet `unknown`, `empty` und `present`. Im normalen Chat werden Verlauf und Einstellungen nur ausgewertet, falls der jeweilige Pfad sie ohnehin geladen hat. Der Beobachter läuft dort beim Verlassen des Handlers. Beim Streaming wird nach der Sitzungsprüfung und dem Laden der Historie unter der Generierungssperre beobachtet. Vorher abgewiesene Streams erreichen diesen Punkt nicht.

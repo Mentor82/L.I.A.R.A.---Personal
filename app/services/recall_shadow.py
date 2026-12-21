@@ -18,6 +18,7 @@ class Decision:
     policy: str
     need: str
     reason: str
+    availability: str = "na"
 
 
 _GREETING = re.compile(r"(?:hallo|hi|hey|guten (?:morgen|tag|abend)|moin)(?: liara)?[!.,? ]*")
@@ -35,16 +36,48 @@ _UNCLEAR = re.compile(
 )
 _PAST = re.compile(
     r"\b(?:das hatten wir (?:doch )?(?:schon|bereits)|erinnerst du dich|"
-    r"was (?:hatten|haben) wir (?:damals |zuletzt |früher )?(?:beschlossen|vereinbart|entschieden)|"
+    r"was (?:hatten|haben) wir (?:(?:damals|zuletzt|früher) "
+    r"(?:(?:für|zum|zur|beim|über) (?:[\w-]+ ){1,5})?)?(?:beschlossen|vereinbart|entschieden)\b|"
     r"(?:früher\w*|damalig\w*|letzt\w*|offen\w*|unser\w*) (?:projekt|entscheidung|lösung|plan)\b|"
     r"(?:letztes mal|beim letzten mal|wie besprochen|damals besprochen))\b"
 )
 _MULTIPLE = re.compile(r"\b(?:beide\w*|mehrere\w*|zwei)\s+(?:projekte\w*|server\w*|pläne\w*)\b")
 
 
+# A clock substring alone cannot rule out other obligations in the turn.
+_CLOCK_ONLY = re.compile(
+    r"(?:bitte )?(?:(?:wie spät|wie ?viel uhr) (?:ist es|haben wir)"
+    r"(?: gerade| jetzt)?(?: bei mir)?|(?:die )?aktuelle uhrzeit|what time is it(?: now)?)"
+    r"(?: bitte)?[?!. ]*"
+)
+_REPORTED = re.compile(r"\b(?:fragte|fragt|sagte|schrieb)\b")
+_HISTORICAL_CLOCK = re.compile(r"\b(?:wie spät|wie ?viel uhr) (?:war|hatten)\b")
+_SCHEDULED = re.compile(r"\b(?:uhrzeit|treffpunkt|termin)\b.*\b(?:vereinbart|verabredet|festgelegt)\b")
+_MIXED_REVISION = re.compile(
+    r"(?:bitte )?(?:setze? (?:bitte )?(?:deine |die )?(?:letzte )?antwort fort|"
+    r"formuliere deine letzte antwort als alternative variante)(?: und |[,;.!?] +)\S"
+)
+
+
+def _template(policy, history, verified, reason):
+    """Only a nonblank, session-bound latest assistant reply is a template."""
+    if verified is False:
+        return Decision(policy, "unavailable", "invalid_binding", "invalid")
+    if verified is not True or history is None:
+        return Decision(policy, "unavailable", "history_unknown", "unknown")
+    if not history:
+        return Decision(policy, "unavailable", "missing_reply", "empty")
+    last = history[-1]
+    content = last.get("content")
+    if last.get("role") != "assistant" or not isinstance(content, str) or not content.strip():
+        return Decision(policy, "unavailable", "missing_reply", "missing")
+    need = "ambiguous" if reason == "mixed_revision" else "bound_history_only"
+    return Decision(policy, need, reason, "bound_present")
+
+
 def decide(message, *, memory_enabled, session_verified, history, local=False):
-    """Only use pre-existing inputs. None means unavailable, [] is a loaded empty window."""
-    policy = ("deny" if memory_enabled is False or session_verified is False else
+    """Policy covers mode and scope. Need never authorizes or executes a search."""
+    policy = ("deny" if local or memory_enabled is False or session_verified is False else
               "allow" if memory_enabled is True and session_verified is True else "unknown")
     if len(message) > 4096:
         return Decision(policy, "unavailable", "input_limit")
@@ -52,33 +85,31 @@ def decide(message, *, memory_enabled, session_verified, history, local=False):
     if not text:
         return Decision(policy, "unavailable", "no_text")
     if is_text_resume(message):
-        return Decision("deny", "bound_history_only", "text_revision")
+        return _template("deny", history, session_verified, "text_revision")
     if local or _GREETING.fullmatch(text) or _ARITHMETIC.fullmatch(text):
-        return Decision("deny", "direct", "local_or_simple")
-    if _META.search(text):
+        return Decision(policy, "direct", "local_or_simple")
+    if _META.search(text) or (_REPORTED.search(text) and is_clock_question(text)):
         return Decision(policy, "unavailable", "guarded_language")
-    if _MULTIPLE.search(text) or _UNCLEAR.fullmatch(text):
+    if _MIXED_REVISION.match(text):
+        return _template("deny", history, session_verified, "mixed_revision")
+    if _CLOCK_ONLY.fullmatch(text):
+        return Decision(policy, "direct", "current_clock")
+    if is_clock_question(text):
+        return Decision(policy, "ambiguous", "mixed_clock")
+    if _MULTIPLE.search(text) or _UNCLEAR.fullmatch(text) or _HISTORICAL_CLOCK.search(text):
         return Decision(policy, "ambiguous", "unclear_target")
     if _HISTORY.search(text):
-        if history and history[-1].get("role") == "assistant" and history[-1].get("content"):
-            return Decision("deny", "bound_history_only", "previous_reply")
-        return Decision(policy, "unavailable", "missing_reply")
+        return _template(policy, history, session_verified, "previous_reply")
     if re.fullmatch(r"du hast post[!?. ]*", text):
         return Decision(policy, "ambiguous", "notification")
-    if _PAST.search(text):
+    if _PAST.search(text) or _SCHEDULED.search(text):
         if history is None:
             return Decision(policy, "unavailable", "history_unknown")
-        # An exact follow-up question with an immediately preceding answer
-        # can refer to that pair. Do not infer completion of an action from it.
-        if (len(history) >= 2 and history[-2].get("role") == "user"
-                and history[-1].get("role") == "assistant" and history[-1].get("content")
-                and text.endswith("?") and history[-2].get("content") == message):
-            return Decision("deny", "bound_history_only", "repeated_question")
-        # A cue only nominates the turn for review. It cannot establish that
-        # an answer is missing, a remembered fact is true or a write succeeded.
-        return Decision(policy, "recall_candidate", "prior_context")
-    if is_clock_question(text):
-        return Decision("deny", "direct", "current_clock")
+        # A text match proves neither a transport retry nor a resolved question.
+        repeated = (session_verified is True and len(history) >= 2 and text.endswith("?")
+                    and history[-2].get("role") == "user" and history[-2].get("content") == message
+                    and history[-1].get("role") == "assistant")
+        return Decision(policy, "recall_candidate", "repeated_question" if repeated else "prior_context")
     return Decision(policy, "unavailable", "no_rule")
 
 
@@ -92,14 +123,17 @@ def observe(message, *, history, local, memory_enabled, session_verified, stream
                           memory_enabled=memory_enabled, session_verified=session_verified)
         elapsed = (perf_counter_ns() - start) // 1000
         logger.info(
-            "recall_shadow v=1 route=%s policy=%s need=%s reason=%s history=%s "
-            "memory=%s concept_calls=%d decision_us=%d",
+            "recall_shadow v=2 route=%s policy=%s need=%s reason=%s history=%s "
+            "memory=%s concept_calls=%d decision_us=%d availability=%s rules=2.1",
             "message" if stream_calls is None else "stream",
             decision.policy, decision.need, decision.reason,
             "unknown" if history is None else "present" if history else "empty",
             "on" if memory_enabled is True else "off" if memory_enabled is False else "unknown",
-            stream_calls or 0, elapsed,
+            stream_calls or 0, elapsed, decision.availability,
         )
+        if settings.clef_shadow_enabled:
+            from services.clef_shadow import observe_local
+            observe_local(decision, message, history)
     except Exception:
         # Never log exception text: a malformed input can contain private data.
         return

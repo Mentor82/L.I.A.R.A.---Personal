@@ -149,23 +149,23 @@ async def stream_ollama_response(
     if session_lock is not None:
         lock_watchdog_task = asyncio.create_task(watchdog_fn(session_lock, lock_lost_event))
 
-    history_available = True
+    shadow_history = conversation_history
     if conversation_history is None and user_id is not None and session_id is not None:
         try:
             with SessionLocal() as db_turn:
                 conversation_history = load_canonical_history(db_turn, session_id, user_id=user_id)
-                # A stopped turn can leave a persisted prompt without a reply.
-                # Keep it visible in history, but never replay it as a new task.
+                # Keep the actual tail for shadow binding before trimming unanswered prompts.
+                shadow_history = conversation_history[-2:]
+                # Do not replay a stopped turn as a new task.
                 while conversation_history and conversation_history[-1]["role"] == "user":
                     conversation_history.pop()
         except Exception:
             logger.exception("Could not load previous chat turns")
-            history_available = False
             conversation_history = []
 
     direct = local_reply(message, history=conversation_history)
     if shadow_concept_calls is not None:
-        observe_recall(message, history=conversation_history if history_available else None,
+        observe_recall(message, history=shadow_history,
                        local=bool(direct), memory_enabled=memory_enabled,
                        session_verified=bool(user_id and session_id), stream_calls=shadow_concept_calls)
     if direct:

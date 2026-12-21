@@ -6,9 +6,8 @@ Ported from www.mw-dresden.de (modules/linep_node/infrastructure/trunk.py) so
 Personal speaks to the cluster like the MW backend does: HELLO -> INVITE ->
 LEASE_ACK on the control port, then a signed SESSION_BIND on the data
 connection, then every frame carries an HMAC-SHA-256/128 (ADR 0003 in
-Mentor82/L.I.A.R.A.-OS). The cluster currently knows a single SL1 key ring, so
-this host holds the cluster key (root-less, mode 0600, outside the repo and the
-world-readable .env) until linepd has per-client key rings.
+Mentor82/L.I.A.R.A.-OS). Keep client keys outside the repository and .env,
+readable only by the service account (mode 0600).
 
 This module imports `linep` at import time; services.linep_provider only
 imports it once LiNeP is actually used (the package is optional, see
@@ -16,6 +15,7 @@ requirements.txt).
 """
 from __future__ import annotations
 
+import json
 import secrets
 import socket
 import threading
@@ -47,17 +47,36 @@ class TrunkRoute:
     key_path: str
 
 
-def load_key(path: str) -> tuple[int, bytes]:
-    """Read the current key only; never include key material in errors/repr."""
+def _unique_fields(pairs):
     values = {}
-    for line in Path(path).read_text(encoding="ascii").splitlines():
-        name, sep, value = line.partition("=")
-        if sep:
-            values[name.strip()] = value.strip()
+    for name, value in pairs:
+        if name in values:
+            raise ValueError("Duplicate field")
+        values[name] = value
+    return values
+
+
+def load_key(path: str) -> tuple[int, bytes]:
+    """Read legacy key=value lines or one client-key generate --json export."""
     try:
-        key_id = int(values["key_id"])
+        text = Path(path).read_text(encoding="utf-8-sig").strip()
+        if text.startswith(("{", "[")):
+            values = json.loads(text, object_pairs_hook=_unique_fields)
+            if not isinstance(values, dict) or values.get("enabled", True) is not True:
+                raise ValueError
+            key_id = values["key_id"]
+            if type(key_id) is not int or not isinstance(values["key"], str) or len(values["key"]) != 64:
+                raise ValueError
+        else:
+            fields = (line.partition("=") for line in text.splitlines())
+            values = _unique_fields(
+                (name.strip(), value.strip()) for name, sep, value in fields
+                if sep and name.strip() in {"key_id", "key"}
+            )
+            key_id = int(values["key_id"])
         key = bytes.fromhex(values["key"])
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, RecursionError):
+        # Parser diagnostics can contain key material.
         raise ValueError("Invalid LiNeP SL1 key file") from None
     if not 0 < key_id <= 65535 or len(key) != 32:
         raise ValueError("Invalid LiNeP SL1 key file")

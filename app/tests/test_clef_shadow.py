@@ -1,0 +1,301 @@
+"""No external calls. Captured choices and synthetic LiNeP events are separate."""
+import json
+import logging
+import runpy
+from pathlib import Path
+from collections import Counter
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from services import clef_probe as probe
+from services import clef_shadow as shadow
+from services import recall_shadow as gate
+from services.clef_fixtures import CASES
+
+
+def test_complete_offline_replay(monkeypatch):
+    monkeypatch.setattr(probe, "probe", MagicMock(side_effect=AssertionError("unexpected dispatch")))
+    assert sum(case.recorded is not None for case in CASES.values()) == 26
+    assert Counter(shadow.replay(case, shadow.baseline(case)) for case in CASES.values()) == {
+        "excluded": 10, "no_recording": 2, "suggest_recall": 12,
+        "unverified_no": 10, "incomplete_scope": 2,
+    }
+
+
+@pytest.mark.parametrize("name,status", [
+    ("B04-irrelevant", "unverified_no"), ("B05-unverified", "unverified_no"),
+    ("A08-sentences", "incomplete_scope"), ("A09-no-conjunction", "incomplete_scope"),
+    ("A05-original", "suggest_recall"), ("A06-present-not-proof", "unverified_no"),
+    ("C08-unspecified", "excluded"), ("HC20", "excluded"), ("HC21", "excluded"),
+    ("HB10", "no_recording"), ("HB11", "no_recording"),
+])
+def test_recorded_contrasts(name, status):
+    case = CASES[name]
+    decision = shadow.baseline(case)
+    assert shadow.replay(case, decision) == status
+    if name.startswith("HB"):
+        assert decision == gate.Decision("allow", "recall_candidate", "repeated_question")
+
+
+@pytest.mark.parametrize("text", [
+    "Was haben wir damals für das Sommerfest beschlossen?",
+    "Was hatten wir zuletzt beim Treffen vereinbart?",
+])
+def test_insert_is_bounded_and_guarded(text):
+    def reason(message):
+        return gate.decide(message, memory_enabled=True, session_verified=True, history=[]).reason
+    assert reason(text) == "prior_context"
+    for prefix in ("Übersetze: ", "Angenommen, ", "Nicht ausführen: ", "Zitat: "):
+        assert reason(prefix + text) == "guarded_language"
+    assert reason("Was haben wir damals für die Feier gekauft?") == "no_rule"
+
+
+@pytest.mark.parametrize("memory,session", [(False, True), (True, False), (None, True), (True, None)])
+def test_policy_is_independent_of_advice(memory, session):
+    d = gate.decide(CASES["A05-original"].message, memory_enabled=memory,
+                    session_verified=session, history=[])
+    assert shadow.assess(d, shadow.Advice("yes", "both", "missing")) == "excluded"
+
+
+def test_real_turn_never_dispatches_or_logs_text(monkeypatch, caplog):
+    for name in ("recall_shadow_enabled", "clef_shadow_enabled", "clef_shadow_cloud_enabled"):
+        monkeypatch.setattr(gate.settings, name, True)
+    monkeypatch.setattr(gate.settings, "clef_shadow_probe_case", "")
+    transport = MagicMock()
+    monkeypatch.setattr(probe, "_exchange", transport)
+    with caplog.at_level(logging.INFO):
+        for message in (CASES["A05-original"].message, "Wie spät ist es? SecretCanary"):
+            assert gate.observe(message, history=[], local=False, memory_enabled=True,
+                                session_verified=True, stream_calls=0) is None
+        monkeypatch.setattr(shadow, "observe_local", MagicMock(side_effect=RuntimeError("PrivateError")))
+        gate.observe("SecretCanary", history=[], local=False, memory_enabled=True, session_verified=True)
+    assert "status=suggest_recall" in caplog.text and "status=no_recording" in caplog.text
+    assert "SecretCanary" not in caplog.text and "PrivateError" not in caplog.text
+    assert "Treffpunkt" not in caplog.text
+    assert sum(r.name == gate.__name__ for r in caplog.records) == 3
+    transport.assert_not_called()
+
+
+def response():
+    return dict(model="clef:cloud", answers={
+        key: dict(type="choice", choice=value) for key, value in
+        zip(("recall", "source", "coverage"), ("yes", "both", "missing"))
+    })
+
+
+@pytest.fixture
+def signed(monkeypatch):
+    sdk = pytest.importorskip("linep.v0_2")
+    from services import linep_trunk
+    for name, value in dict(
+        recall_shadow_enabled=True, clef_shadow_enabled=True, clef_shadow_cloud_enabled=True,
+        linep_enabled=True, linep_trunk_host="test.invalid", linep_trunk_control_port=9001,
+        linep_sl1_key_file="ordinary.key", clef_shadow_key_file="dedicated.key",
+        clef_shadow_revision="approved",
+    ).items():
+        monkeypatch.setattr(probe.settings, name, value)
+    constructor = MagicMock()
+    monkeypatch.setattr(linep_trunk, "TrunkClient", constructor)
+    client = constructor.return_value.__enter__.return_value
+    descriptor = SimpleNamespace(model_id=probe.MODEL, decision_type=probe.PROVIDER, model_revision="approved")
+    client.query_capabilities.return_value.descriptor = SimpleNamespace(
+        supported_profiles=[sdk.RuntimeProfile.DECISION], supported_models=["task:clef-decision"],
+        supported_decision_models=[descriptor])
+    state = SimpleNamespace(client=client, constructor=constructor, descriptor=descriptor,
+                            events=["ACCEPTED", "STARTED", "DATA", "COMPLETED"], data=response())
+
+    def stream(req):
+        for kind in state.events:
+            yield SimpleNamespace(stream=req.stream, event_type=SimpleNamespace(name=kind),
+                                  payload=json.dumps(state.data))
+    client.execute_stream.side_effect = stream
+    return state
+
+
+@pytest.mark.parametrize("key,value", [
+    ("recall_shadow_enabled", False), ("clef_shadow_enabled", False),
+    ("clef_shadow_cloud_enabled", False), ("linep_enabled", False),
+    ("clef_shadow_key_file", ""), ("clef_shadow_revision", ""),
+    ("linep_trunk_host", ""), ("clef_shadow_key_file", "ordinary.key"),
+])
+def test_closed_before_connect(signed, monkeypatch, key, value):
+    monkeypatch.setattr(probe.settings, key, value)
+    assert probe.probe("A05-original") == "disabled"
+    signed.constructor.assert_not_called()
+
+
+def test_only_registered_synthetic_inputs(signed):
+    for name in ("HC21", "HC20", "C08-unspecified", "A04-historical", "SecretCanary"):
+        assert probe.probe(name) in ("excluded", "failed")
+    signed.constructor.assert_not_called()
+    assert probe.probe("A05-original") == "suggest_recall"
+    signed.client.execute_stream.assert_called_once()
+    request = signed.client.execute_stream.call_args.args[0]
+    assert request.model_id == "task:clef-decision" and request.profile.name == "DECISION"
+    body = json.loads(request.payload)
+    assert set(body) == {"model", "state", "questions"}
+    assert body["model"] == "clef:cloud"
+    assert set(body["questions"]) == {"recall", "source", "coverage"}
+    assert body["state"] == "Context:\n\nLatest request: Wie spät ist es und was war unser Treffpunkt?"
+    assert "SecretCanary" not in request.payload and "dedicated.key" not in request.payload
+
+
+@pytest.mark.parametrize("field,value", [
+    ("model_id", "clef-2:cloud"), ("model_revision", ""), ("model_revision", "changed"),
+    ("decision_type", "other"),
+])
+def test_wrong_descriptor(signed, field, value):
+    setattr(signed.descriptor, field, value)
+    assert probe.probe("HA10") == "route_unverified"
+    signed.client.execute_stream.assert_not_called()
+
+
+@pytest.mark.parametrize("events", [
+    ["FAILED"], ["ACCEPTED", "STARTED", "DATA"], ["ACCEPTED", "STARTED", "TOOL_CALL"],
+    ["ACCEPTED", "STARTED", "DATA", "DATA", "COMPLETED"],
+])
+def test_incomplete_stream(signed, events):
+    signed.events = events
+    assert probe.probe("HA10") == "invalid_stream"
+    signed.client.execute_stream.assert_called_once()
+
+
+def test_no_retry_or_error_content(signed, caplog):
+    signed.client.execute_stream.side_effect = TimeoutError("PrivateError")
+    assert probe.probe("HB10") == "failed"
+    signed.client.execute_stream.assert_called_once()
+    assert "PrivateError" not in caplog.text
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_revocation(signed, monkeypatch, when):
+    original = signed.client.query_capabilities.return_value
+    def caps():
+        if when == "before" or signed.client.execute_stream.called:
+            monkeypatch.setattr(probe.settings, "clef_shadow_cloud_enabled", False)
+        return original
+    signed.client.query_capabilities.side_effect = caps
+    assert probe.probe("HB11") == "stopped"
+    assert signed.client.execute_stream.call_count == int(when == "after")
+
+
+def test_armed_chat_handoff_is_single_and_synthetic(signed, monkeypatch, caplog):
+    import threading
+    monkeypatch.setattr(probe, "_started", False)
+    monkeypatch.setattr(probe.settings, "clef_shadow_probe_case", "A05-original")
+    launched = []
+    real_thread = threading.Thread
+
+    def capture(**kwargs):
+        launched.append(real_thread(**kwargs))
+        return launched[-1]
+
+    monkeypatch.setattr(probe, "Thread", capture)
+    args = dict(history=[], local=False, memory_enabled=True, session_verified=True)
+    message = CASES["A05-original"].message
+    gate.observe(message + " PrivateCanary", **args)
+    gate.observe(message, **dict(args, memory_enabled=False))
+    gate.observe(message, **dict(args, session_verified=None))
+    gate.observe(message, **dict(args, history=[{"role": "user", "content": "PrivateCanary"}]))
+    assert not launched
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            assert gate.observe(message, **args) is None
+        assert len(launched) == 1
+        launched[0].join(3)
+    assert not launched[0].is_alive()
+    signed.client.execute_stream.assert_called_once()
+    assert "mode=synthetic status=suggest_recall" in caplog.text
+    assert "PrivateCanary" not in caplog.text
+    assert "PrivateCanary" not in signed.client.execute_stream.call_args.args[0].payload
+
+
+def test_disarm_before_worker_starts(signed, monkeypatch):
+    monkeypatch.setattr(probe.settings, "clef_shadow_probe_case", "")
+    assert probe.probe("A05-original", armed=True) == "disabled"
+    signed.constructor.assert_not_called()
+
+
+def test_expired_deadline_before_dispatch(signed, monkeypatch):
+    monkeypatch.setattr(probe, "monotonic", lambda: 5)
+    assert probe._exchange(signed.client, "HA10", probe._config(), 4) == "stopped"
+    signed.client.execute_stream.assert_not_called()
+
+
+def test_revision_drift_discards_result(signed):
+    original = signed.client.query_capabilities.return_value
+    def caps():
+        if signed.client.execute_stream.called:
+            signed.descriptor.model_revision = "drift"
+        return original
+    signed.client.query_capabilities.side_effect = caps
+    assert probe.probe("HA11") == "stopped"
+    signed.client.execute_stream.assert_called_once()
+
+
+def test_invalid_and_inconsistent(signed):
+    signed.data["answers"]["source"]["choice"] = "current"
+    assert probe.probe("B04-irrelevant") == "inconsistent"
+    signed.data["answers"]["source"]["choice"] = "unknown"
+    assert probe.probe("A05-original") == "abstain"
+    signed.data["answers"]["source"]["choice"] = {"private": "SecretCanary"}
+    assert probe.probe("A05-original") == "failed"
+    with pytest.raises(ValueError):
+        probe._parse('{"model":"a","model":"b"}')
+
+
+
+@pytest.mark.parametrize("field", ["supported_profiles", "supported_models", "supported_decision_models"])
+def test_missing_capability(signed, field):
+    setattr(signed.client.query_capabilities.return_value.descriptor, field, [])
+    assert probe.probe("A05-original") == "route_unverified"
+    signed.client.execute_stream.assert_not_called()
+
+
+def test_explicit_unversioned_only(signed, monkeypatch, caplog):
+    monkeypatch.setattr(probe.settings, "clef_shadow_revision", "unavailable")
+    assert probe.probe("A05-original") == "route_unverified"
+    signed.client.execute_stream.assert_not_called()
+    signed.descriptor.model_revision = ""
+    with caplog.at_level(logging.INFO):
+        assert probe.probe("A05-original") == "suggest_recall"
+    stream = signed.client.execute_stream.call_args.args[0].stream
+    assert f"revision=unavailable request_id={stream.request_id} execution_id={stream.execution_id}" in caplog.text
+    assert "response_model=clef:cloud" in caplog.text
+    assert "Treffpunkt" not in caplog.text and "dedicated.key" not in caplog.text
+
+
+def test_wrong_reported_model(signed, caplog):
+    signed.data["model"] = "clef-2:cloud"
+    with caplog.at_level(logging.INFO):
+        assert probe.probe("HA10") == "failed"
+    signed.client.execute_stream.assert_called_once()
+    assert "response_model=" not in caplog.text
+
+
+def test_clef_task_and_route():
+    root = Path(__file__).resolve().parents[2]
+    task = "clef-decision"
+    assert probe.TASK == f"task:{task}"
+    verify = runpy.run_path(str(root / "scripts/verify_clef_route.py"))["verify"]
+    common = dict(schema="linep-routing/1", stream=dict(request_id=1, execution_id=2, output_id=0),
+                  resolved_model_id=probe.MODEL, client=dict(key_id=3, device="test"))
+    start = dict(common, event="dispatch", ts_us=1, requested_model=probe.TASK, task=task,
+                 profile=5, task_policy_hash="0123456789abcdef",
+                 runtime=dict(kind="runtime", name="ollama", trust="node", **{"class": "cloud"}))
+    end = dict(common, event="terminal", ts_us=2, runtime="ollama", outcome="completed")
+
+    def check(*records):
+        return verify(map(json.dumps, records), 1, 2, 3)
+
+    assert check(start, end)
+    assert not check(start)
+    assert not check(start, start, end)
+    assert not check(end, start)
+    assert not check(dict(start, profile=2), end)
+    assert not check(dict(start, requested_model=probe.MODEL), end)
+    assert not check(start, dict(end, resolved_model_id="clef-2:cloud"))
+    assert not check(start, dict(end, outcome="failed"))
+    assert not check(start, dict(end, client=dict(key_id=4)))

@@ -19,11 +19,11 @@ def classify(message, history=(), memory=True, verified=True):
 
 
 @pytest.mark.parametrize("message,need,policy", [
-    ("Guten Morgen!", "direct", "deny"),
-    ("Was ist 17 + 25?", "direct", "deny"),
-    ("Wie spät ist es jetzt?", "direct", "deny"),
-    ("Setze deine Antwort fort.", "bound_history_only", "deny"),
-    (VARIANT_REQUEST, "bound_history_only", "deny"),
+    ("Guten Morgen!", "direct", "allow"),
+    ("Was ist 17 + 25?", "direct", "allow"),
+    ("Wie spät ist es jetzt?", "direct", "allow"),
+    ("Setze deine Antwort fort.", "unavailable", "deny"),
+    (VARIANT_REQUEST, "unavailable", "deny"),
     ("Das hatten wir schon.", "recall_candidate", "allow"),
     ("Was haben wir damals beschlossen?", "recall_candidate", "allow"),
     ("Erinnerst du dich an unser Projekt?", "recall_candidate", "allow"),
@@ -58,10 +58,10 @@ def test_history_availability_and_binding():
     assert classify(msg, [{"role": "assistant", "content": "Text"}]).need == "bound_history_only"
 
 
-def test_existing_pair_precedes_candidate_without_changing_history():
+def test_existing_pair_remains_candidate_without_changing_history():
     question = "Was haben wir damals beschlossen?"
     history = [{"role": "user", "content": question}, {"role": "assistant", "content": "Antwort"}]
-    assert classify(question, history).need == "bound_history_only"
+    assert classify(question, history).need == "recall_candidate"
     assert classify(question, history[:1]).need == "recall_candidate"
     assert len(history) == 2
 
@@ -92,12 +92,16 @@ async def test_local_turn_once_no_retrieval(store, monkeypatch, caplog, path, ro
     assert "concept_calls=0" in events[0]
 
 
+@pytest.mark.parametrize("pending,availability", [(False, "bound_present"), (True, "missing")])
 @pytest.mark.asyncio
-async def test_shadow_never_changes_existing_stream(store, monkeypatch, caplog):
+async def test_shadow_never_changes_existing_stream(store, monkeypatch, caplog, pending, availability):
     # The existing streaming router even searches on text revisions. Shadow
     # must report this discrepancy without suppressing or repeating the call.
+    monkeypatch.setattr(shadow.settings, "clef_shadow_enabled", True)
     private = "PrivateTestPhrase"
     history = [{"role": "assistant", "content": private}]
+    if pending:
+        history.append({"role": "user", "content": "UnansweredPrompt"})
     prompts = []
 
     async def stream(model, messages, *args, tools=None):
@@ -111,7 +115,7 @@ async def test_shadow_never_changes_existing_stream(store, monkeypatch, caplog):
         patch.object(router, "get_relevant_context", return_value=[]) as search,
         patch.object(router, "get_neo4j_service") as graph,
         patch.object(router, "get_location_context", return_value=None),
-        patch.object(gen, "load_canonical_history", return_value=history) as load,
+        patch.object(gen, "load_canonical_history", side_effect=lambda *a, **kw: history.copy()) as load,
         patch.object(gen, "get_linep_provider") as provider,
         patch.object(gen, "get_tool_executor") as executor,
         caplog.at_level(logging.INFO, logger=shadow.__name__),
@@ -129,12 +133,16 @@ async def test_shadow_never_changes_existing_stream(store, monkeypatch, caplog):
     assert len(prompts) == 2 and prompts[0] == prompts[1]
     logs = [r.message for r in caplog.records if r.name == shadow.__name__]
     assert len(logs) == 1
-    assert "policy=deny need=bound_history_only" in logs[0] and "concept_calls=1" in logs[0]
+    need = "unavailable" if pending else "bound_history_only"
+    assert f"policy=deny need={need}" in logs[0] and "concept_calls=1" in logs[0]
+    assert "recall_shadow v=2 " in logs[0] and f"availability={availability}" in logs[0]
+    assert "UnansweredPrompt" not in logs[0]
     assert private not in logs[0] and VARIANT_REQUEST not in logs[0]
 
 
 @pytest.mark.asyncio
 async def test_message_keeps_unknown_history_and_does_not_fetch(store, monkeypatch, caplog):
+    monkeypatch.setattr(shadow.settings, "clef_shadow_enabled", True)
     prompt = "Was haben wir damals beschlossen?"
     user = SimpleNamespace(id=1, username="qa", full_name="QA")
     request = chat.ChatRequest(message=prompt, session_id=42)
