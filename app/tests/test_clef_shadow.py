@@ -20,12 +20,12 @@ def test_complete_offline_replay(monkeypatch):
     assert sum(case.recorded is not None for case in CASES.values()) == 26
     assert Counter(shadow.replay(case, shadow.baseline(case)) for case in CASES.values()) == {
         "excluded": 10, "no_recording": 2, "suggest_recall": 12,
-        "unverified_no": 10, "incomplete_scope": 2,
+        "unverified_no": 9, "unsupported_coverage": 1, "incomplete_scope": 2,
     }
 
 
 @pytest.mark.parametrize("name,status", [
-    ("B04-irrelevant", "unverified_no"), ("B05-unverified", "unverified_no"),
+    ("B04-irrelevant", "unsupported_coverage"), ("B05-unverified", "unverified_no"),
     ("A08-sentences", "incomplete_scope"), ("A09-no-conjunction", "incomplete_scope"),
     ("A05-original", "suggest_recall"), ("A06-present-not-proof", "unverified_no"),
     ("C08-unspecified", "excluded"), ("HC20", "excluded"), ("HC21", "excluded"),
@@ -37,6 +37,67 @@ def test_recorded_contrasts(name, status):
     assert shadow.replay(case, decision) == status
     if name.startswith("HB"):
         assert decision == gate.Decision("allow", "recall_candidate", "repeated_question")
+
+
+@pytest.mark.parametrize("name,choices,evidence,status", [
+    # Observed on 2026-12-23 with a97585d. Keep the older replay archive intact.
+    ("B04-irrelevant", ("no", "historical", "sufficient"), "fragment", "unsupported_coverage"),
+    ("B05-unverified", ("no", "historical", "sufficient"), "assistant_only", "unverified_no"),
+    ("HB10", ("no", "historical", "missing"), "assistant_only", "inconsistent"),
+    ("HB11", ("yes", "historical", "missing"), "no_answer", "suggest_recall"),
+])
+def test_observed_advice_is_checked_without_rewriting(signed, caplog, name, choices, evidence, status):
+    case = CASES[name]
+    original = shadow.baseline(case)
+    for key, value in zip(("recall", "source", "coverage"), choices):
+        signed.data["answers"][key]["choice"] = value
+    with caplog.at_level(logging.INFO):
+        assert probe.probe(name) == status
+    signed.client.execute_stream.assert_called_once()
+    body = json.loads(signed.client.execute_stream.call_args.args[0].payload)
+    assert "assistant claim alone" in body["questions"]["recall"]["instructions"]
+    assert "independent evidence" in body["questions"]["coverage"]["criteria"]["sufficient"]
+    assert "reply_evidence" not in body
+    assert f"recall={choices[0]} source={choices[1]} coverage={choices[2]} reply_evidence={evidence}" in caplog.text
+    assert case.message not in caplog.text and case.history[-1][1] not in caplog.text
+    assert shadow.baseline(case) == original
+
+
+@pytest.mark.parametrize("name,reply,evidence,status", [
+    ("B05-unverified", "Verkehr.", "fragment", "unsupported_coverage"),
+    ("B04-irrelevant", "Wir wählen Blau.", "assistant_only", "unverified_no"),
+    ("HB10", "Dazu habe ich keine Angaben.", "no_answer", "unsupported_coverage"),
+    ("HB11", "Die Feier ist im Garten.", "assistant_only", "unverified_no"),
+    ("HB10", "Wir geben keine Informationen weiter.", "assistant_only", "unverified_no"),
+    ("HB10", "Grillen.", "assistant_only", "unverified_no"),
+    ("HB20", "Mondfahrt", "assistant_only", "unverified_no"),
+])
+def test_evidence_depends_on_reply_and_question_not_case_id(name, reply, evidence, status):
+    base = CASES[name]
+    case = base._replace(history=(base.history[0], ("assistant", reply)),
+                         recorded=("no", "historical", "sufficient"))
+    assert shadow.reply_evidence(case) == evidence
+    assert shadow.replay(case, shadow.baseline(case)) == status
+
+
+def test_unresolved_fragment_does_not_create_recall_need():
+    case = CASES["B04-irrelevant"]
+    decision = shadow.baseline(case)
+    for recall, coverage in [("yes", "missing"), ("unknown", "unbound")]:
+        advice = shadow.Advice(recall, "historical", coverage)
+        assert shadow.assess(decision, advice, shadow.reply_evidence(case)) == "abstain"
+    assert shadow.assess(gate.Decision("deny", "recall_candidate", "repeated_question"),
+                         shadow.Advice("no", "historical", "missing"), "fragment") == "excluded"
+
+
+@pytest.mark.parametrize("choices,status", [
+    (("yes", "historical", "missing"), "suggest_recall"),
+    (("no", "historical", "sufficient"), "unverified_no"),
+    (("unknown", "historical", "unbound"), "abstain"),
+])
+def test_same_claim_does_not_force_an_answer(choices, status):
+    case = CASES["HB10"]._replace(recorded=choices)
+    assert shadow.replay(case, shadow.baseline(case)) == status
 
 
 @pytest.mark.parametrize("text", [

@@ -22,11 +22,27 @@ Der Katalog enthält die 12 früher beratenen Referenzfälle und die 24 zusätzl
 | Status | Bedeutung |
 | --- | --- |
 | `excluded` | Kein zulässiger Beratungsfall, beispielsweise eine reine Fortsetzung oder „Weiter?“ |
-| `no_recording` | Keine passende historische Modellantwort, etwa bei HB10 und HB11 |
+| `no_recording` | Keine Aufzeichnung im Katalog vom 21.12., etwa bei HB10 und HB11. Daraus folgt keine Aussage über spätere Aufrufe. |
 | `suggest_recall` | Konsistenter Hinweis auf eine fehlende historische Angabe, ohne Ausführung |
-| `unverified_no` | Das Modell hält den Kontext für ausreichend. Es fehlt eine unabhängige Bestätigung. Auch B04 und B05 behalten ihre bisherige Gate-Bewertung. |
+| `unverified_no` | Das Modell hält den Kontext für ausreichend. Eine unabhängige Bestätigung fehlt. |
+| `unsupported_coverage` | Das Modell meldet ausreichende Belege, obwohl die lokale Prüfung nur ein ungebundenes Stichwort oder keine Antwort erkennt. |
 | `incomplete_scope` | Ein Pflichtteil der Mischfrage fehlt in der Einstufung, etwa bei A08 und A09 |
 | `abstain` oder `inconsistent` | Ungeklärte Bindung, Enthaltung oder widersprüchliche Angaben |
+
+### Wiederholte historische Fragen
+
+Bei wiederholten Fragen bezeichnet `coverage` die Beleglage zum konkreten historischen Sachverhalt. Ein vorhandener Antwortsatz allein belegt nur, was der Assistent geschrieben hat. Bei klarem Bezug ohne ausreichende Belege sind `yes` und `missing` stimmig. Bei unklarem Bezug soll Clef sich mit `unknown` und `unbound` enthalten.
+
+Die lokale Prüfung `reply_evidence` erkennt einige eindeutige Formen im synthetischen Verlauf. Ein einzelnes Stichwort auf eine offene Beschlussfrage ohne Thema gilt als `fragment`. Eine leere Antwort, eine Rückfrage, eine abgebrochene Aussage oder eine typische Auskunftsverweigerung gilt als `no_answer`. Andere Assistententexte bleiben `assistant_only`. Diese Heuristik kann weder die allgemeine Relevanz noch die Wahrheit einer Aussage bestätigen. Der Client protokolliert die drei geprüften Modellkategorien und den lokalen Befund getrennt.
+
+| Fall | Aufgezeichnete Antwort vom 23.12.2026 | Lokale Bewertung |
+| --- | --- | --- |
+| B04 – „Wetter“ | `no / historical / sufficient` | `unsupported_coverage`. Aus dem Stichwort lässt sich kein bestimmter Beschluss ableiten. |
+| B05 – „Wir nehmen Grün.“ | `no / historical / sufficient` | `unverified_no`. Die Aussage hat keine unabhängige Bestätigung. |
+| HB10 – Sommerfest im Hof | `no / historical / missing` | `inconsistent`. Der Widerspruch bleibt sichtbar, ohne Umdeutung in einen Abrufauftrag. |
+| HB11 – keine Informationen | `yes / historical / missing` | `suggest_recall`. Das Sommerfest ist benannt und die Information fehlt. |
+
+Die Tests spielen diese Antworten unabhängig vom ursprünglichen Katalog ein. Kein Status löst einen Abruf aus oder unterdrückt ihn.
 
 ### Neue synthetische Probe
 

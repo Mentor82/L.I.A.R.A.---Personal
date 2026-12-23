@@ -1,5 +1,6 @@
 """Clef shadow evaluation. The only optional handoff is an armed synthetic case ID."""
 import logging
+import re
 from dataclasses import dataclass
 
 from core.config import settings
@@ -36,10 +37,35 @@ def baseline(case: Fixture) -> Decision:
     return decide(case.message, history=history, session_verified=True, memory_enabled=True)
 
 
-def assess(decision: Decision, advice: Advice) -> str:
+def reply_evidence(case: Fixture) -> str:
+    """Conservative local check for a repeated question and one assistant reply.
+
+    A fragment cannot establish an open-ended decision. A short answer to a
+    narrower question (e.g. a name) may still be a candidate. Never certify it.
+    """
+    history = case.history
+    if (not history or len(history) != 2 or history[0] != ("user", case.message)
+            or history[1][0] != "assistant"):
+        return "unknown"
+    text = " ".join(history[1][1].casefold().split())
+    if (not text or text.endswith(("…", "...", "?"))
+            or re.fullmatch(r"(?:(?:dazu habe ich|ich habe dazu) (?:leider )?keine "
+                            r"(?:informationen|angaben)|das weiß ich (?:leider )?nicht)[.!]?", text)):
+        return "no_answer"
+    question = " ".join(case.message.casefold().split())
+    if (len(text.split()) == 1 and re.fullmatch(
+            r"was (?:haben|hatten) wir (?:(?:damals|früher|zuletzt) )?"
+            r"(?:beschlossen|vereinbart|entschieden)\?", question)):
+        return "fragment"
+    return "assistant_only"
+
+
+def assess(decision: Decision, advice: Advice, evidence: str = "unknown") -> str:
     """Only diagnostics. No label can suppress recall, prove a fact or grant scope."""
     if not eligible(decision):
         return "excluded"
+    if advice.recall == "no" and advice.coverage == "missing":
+        return "inconsistent"
     if "unknown" in (advice.recall, advice.source, advice.coverage) or advice.coverage == "unbound":
         return "abstain"
     if decision.reason == "mixed_clock" and advice.source != "both":
@@ -49,9 +75,13 @@ def assess(decision: Decision, advice: Advice) -> str:
     ):
         return "inconsistent"
     if advice.recall == "no" and advice.coverage == "sufficient":
+        if evidence in ("fragment", "no_answer"):
+            return "unsupported_coverage"
         # Neither an assistant turn nor a model score is independent proof.
         return "unverified_no"
     if advice.recall == "yes" and advice.coverage == "missing":
+        if evidence == "fragment":
+            return "abstain"
         return "suggest_recall"
     return "inconsistent"
 
@@ -61,7 +91,7 @@ def replay(case: Fixture, decision: Decision) -> str:
         return "excluded"
     if case.recorded is None:
         return "no_recording"
-    return assess(decision, Advice(*case.recorded))
+    return assess(decision, Advice(*case.recorded), reply_evidence(case))
 
 
 def observe_local(decision, message, history):
