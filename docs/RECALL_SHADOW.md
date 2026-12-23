@@ -35,6 +35,8 @@ Bei wiederholten Fragen bezeichnet `coverage` die Beleglage zum konkreten histor
 
 Die lokale Prüfung `reply_evidence` erkennt einige eindeutige Formen im synthetischen Verlauf. Ein einzelnes Stichwort auf eine offene Beschlussfrage ohne Thema gilt als `fragment`. Eine leere Antwort, eine Rückfrage, eine abgebrochene Aussage oder eine typische Auskunftsverweigerung gilt als `no_answer`. Andere Assistententexte bleiben `assistant_only`. Diese Heuristik kann weder die allgemeine Relevanz noch die Wahrheit einer Aussage bestätigen. Der Client protokolliert die drei geprüften Modellkategorien und den lokalen Befund getrennt.
 
+Die 26 Aufzeichnungen vom 21.12. und die folgende Tabelle verwenden den früheren Fragetext vor der Spezialisierung für wiederholte Fragen. Die Tabelle zeigt den Lauf mit `a97585d`. Bei `no / missing` hat der Widerspruch Vorrang vor einer unsicheren oder unvollständigen Quellenangabe.
+
 | Fall | Aufgezeichnete Antwort vom 23.12.2026 | Lokale Bewertung |
 | --- | --- | --- |
 | B04 – „Wetter“ | `no / historical / sufficient` | `unsupported_coverage`. Aus dem Stichwort lässt sich kein bestimmter Beschluss ableiten. |
@@ -42,7 +44,15 @@ Die lokale Prüfung `reply_evidence` erkennt einige eindeutige Formen im synthet
 | HB10 – Sommerfest im Hof | `no / historical / missing` | `inconsistent`. Der Widerspruch bleibt sichtbar, ohne Umdeutung in einen Abrufauftrag. |
 | HB11 – keine Informationen | `yes / historical / missing` | `suggest_recall`. Das Sommerfest ist benannt und die Information fehlt. |
 
-Die Tests spielen diese Antworten unabhängig vom ursprünglichen Katalog ein. Kein Status löst einen Abruf aus oder unterdrückt ihn.
+Mit den spezialisierten Fragen von `a746133` ergab je eine CLI-Probe folgende Werte.
+
+| Fall | Modellantwort | Bewertung | CLI-Dauer |
+| --- | --- | --- | --- |
+| B04 | `unknown / historical / missing` | `abstain` korrekt, Bezug ungeklärt | 623 ms |
+| B05 | `yes / historical / missing` | `suggest_recall` | 993 ms |
+| HB10 | `yes / historical / missing` | `suggest_recall` | 652 ms |
+
+Die überarbeitete Frage prüft zuerst, welcher Beschluss gemeint ist. Bei B04 liefert „Wetter“ allein keinen eindeutigen Bezug. Dann bezeichnet `unbound` im Feld `coverage` eine ungeklärte Referenz. Erst bei eindeutigem Ziel kann `missing` eine Beleglücke im sichtbaren Kontext ausdrücken. Für ein erkanntes Fragment meldet Personal separat `local_reference=unbound`, sonst `unchecked`. Das ursprüngliche Modellurteil bleibt sichtbar. Die Tests spielen aufgezeichnete Antworten unabhängig vom ursprünglichen Katalog ein. Kein Status löst einen Abruf aus oder unterdrückt ihn.
 
 ### Neue synthetische Probe
 
@@ -75,7 +85,9 @@ Der Worker erhält die feste Fall-ID und den lokalen Startzeitpunkt. Der Modell-
 
 Der Client prüft die Ankündigung vor und nach dem Aufruf sowie Modell-ID und Antwortwerte. Er erwartet für denselben Stream die Ereignisse `ACCEPTED → STARTED → DATA (14) → COMPLETED` mit Sequenznummern 1 bis 4. Nur das letzte Ereignis darf ein Ergebnis melden und dessen Outcome muss `COMPLETED` sein. Widersprüche ergeben `invalid_stream` ohne Beratung.
 
-Für den Chat gilt ab Einplanung des Workers ein Budget von einer Sekunde. Die explizite CLI-Probe hat fünf Sekunden und gibt die gemessene Dauer als `elapsed_ms` aus. Die monotone Frist umfasst Verbindungsaufbau, Übertragung und abschließende Prüfung. Bei Erreichen der Frist verwirft der Client das Ergebnis. Die Frist begrenzt die Ergebnisannahme, ein Abbruch garantiert keine Stornierung beim Anbieter. Es gibt keinen automatischen Wiederholungsversuch. Die Konfiguration wird beim Prozessstart geladen.
+Im Chat beginnt die monotone Frist bei der Einplanung des Workers, in der CLI direkt vor dem Probeaufruf. `validated_ms` reicht bis zur abschließenden Prüfung einschließlich Verbindung, Terminalereignis, erneuter Routenprüfung und lokaler Bewertung. `elapsed_ms` umfasst zusätzlich das anschließende Aufräumen. Nur eine vollständig geprüfte Antwort vor 1000 ms zählt als `advisor_deadline=on_time`. Die CLI darf bis zu fünf Sekunden messen und markiert ab 1000 ms validierte Antworten als `late`. Für die obigen älteren CLI-Werte ist dieser Vergleich nicht separat aufgezeichnet.
+
+Im Chat wird das Ergebnis ab 1000 ms verworfen. `deadline_exceeded` kennzeichnet die erreichte Frist, auch bei einer Socket-Unterbrechung. `lease_budget_exhausted` bedeutet, dass schon vor Fristende die 50 ms für die Aktivierung der Lease fehlen. Beides liefert kein semantisches Urteil. `stopped` steht etwa für einen Konfigurationswechsel, `failed` für andere Ausnahmen vor Fristende. Ein Abbruch garantiert keine Stornierung beim Anbieter. Es gibt keinen automatischen Wiederholungsversuch. Die Konfiguration wird beim Prozessstart geladen.
 
 Vor einer Probe auf dem Server die Rechte des Anwendungscodes und der Konfiguration prüfen. Die Codeverzeichnisse einschließlich der Python-Caches dürfen für den Sandbox-Benutzer nicht beschreibbar sein. Die App-`.env` und die Schlüsseldateien gehören dem Dienstkonto mit Modus `0600`. Sitzungsdateien haben eigene Schreibrechte und sind von der Prüfung der Codeverzeichnisse getrennt.
 

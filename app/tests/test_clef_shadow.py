@@ -268,8 +268,83 @@ def test_absolute_budget_includes_final_assessment(signed, monkeypatch, armed, b
     monkeypatch.setattr(probe, "assess", assess)
     status = probe.probe("A05-original", armed=armed, queued_at=10)
     assert signed.constructor.call_args.kwargs["timeout"] == budget - 0.25
-    assert status == ("suggest_recall" if delta < 0 else "stopped")
+    assert status == ("suggest_recall" if delta < 0 else "deadline_exceeded")
     signed.client.execute_stream.assert_called_once()
+
+
+@pytest.mark.parametrize("name,recall,coverage,reference,status", [
+    ("B04-irrelevant", "unknown", "missing", "unbound", "abstain"),
+    ("B04-irrelevant", "unknown", "unbound", "unbound", "abstain"),
+    ("B05-unverified", "yes", "missing", "unchecked", "suggest_recall"),
+    ("HB10", "yes", "missing", "unchecked", "suggest_recall"),
+])
+def test_reference_does_not_overwrite_model(signed, caplog, name, recall, coverage, reference, status):
+    for key, value in zip(("recall", "source", "coverage"), (recall, "historical", coverage)):
+        signed.data["answers"][key]["choice"] = value
+    with caplog.at_level(logging.INFO):
+        assert probe.probe(name) == status
+    assert f"coverage={coverage} " in caplog.text
+    assert f"local_reference={reference} " in caplog.text
+    criteria = json.loads(signed.client.execute_stream.call_args.args[0].payload)["questions"]["coverage"]["criteria"]
+    assert "topic fragment" in criteria["unbound"] and "specific target" in criteria["missing"]
+
+
+@pytest.mark.parametrize("name,source", [("B05-unverified", "unknown"), ("A05-original", "historical")])
+def test_contradiction_precedes_uncertain_or_incomplete_source(name, source):
+    assert shadow.assess(shadow.baseline(CASES[name]), shadow.Advice("no", source, "missing")) == "inconsistent"
+
+
+@pytest.mark.parametrize("ms,expected", [(999, "on_time"), (1000, "late"), (1001, "late")])
+def test_cli_separates_validated_time_from_advisor_deadline(signed, monkeypatch, caplog, ms, expected):
+    now = [10.0]
+    monkeypatch.setattr(probe, "monotonic", lambda: now[0])
+    signed.data["answers"]["source"]["choice"] = "historical"
+    original = probe.assess
+
+    def finish(*args):
+        now[0] = 10 + ms / 1000
+        return original(*args)
+
+    monkeypatch.setattr(probe, "assess", finish)
+    with caplog.at_level(logging.INFO):
+        assert probe.probe("B05-unverified") == "suggest_recall"
+    assert f"validated_ms={ms}.000 advisor_deadline={expected}" in caplog.text
+    signed.client.bind.assert_called_once_with(deadline=15)
+
+
+def test_timer_interruption_is_not_transport_failure(signed, monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr(probe, "monotonic", lambda: now[0])
+    monkeypatch.setattr(probe.settings, "clef_shadow_probe_case", "B05-unverified")
+
+    def interrupt(**kwargs):
+        now[0] = kwargs["deadline"]
+        raise OSError
+
+    signed.client.bind.side_effect = interrupt
+    assert probe.probe("B05-unverified", armed=True, queued_at=9.25) == "deadline_exceeded"
+    signed.client.bind.assert_called_once_with(deadline=10.25)
+    signed.client.execute_stream.assert_not_called()
+
+
+def test_lease_reserves_activation_delay_and_recomputes_udp_timeout(signed, monkeypatch):
+    from services import linep_trunk as trunk
+    clock = MagicMock()
+    clock.monotonic.side_effect = [10.1, 10.2, 10.7, 10.951]
+    monkeypatch.setattr(trunk, "time", clock)
+    sock = MagicMock()
+    monkeypatch.setattr(trunk, "socket", sock)
+    sock.timeout = TimeoutError
+    udp = sock.socket.return_value.__enter__.return_value
+    udp.recv.side_effect = TimeoutError
+    with pytest.raises(trunk.LeaseBudgetExceeded):
+        trunk.acquire_lease(trunk.TrunkRoute("test.invalid", 9000, 9001, ""), 1, deadline=11)
+    assert [c.args[0] for c in udp.settimeout.call_args_list] == pytest.approx([0.85, 0.75, 0.25])
+    udp.send.assert_called_once()
+    clock.sleep.assert_not_called()
+    signed.client.bind.side_effect = trunk.LeaseBudgetExceeded
+    assert probe.probe("B05-unverified") == "lease_budget_exhausted"
+    signed.client.execute_stream.assert_not_called()
 
 
 def test_expired_in_queue_does_not_connect(signed, monkeypatch):
@@ -291,7 +366,7 @@ def test_data_does_not_extend_deadline(signed, monkeypatch):
             yield event
 
     signed.client.execute_stream.side_effect = delayed
-    assert probe.probe("A05-original", armed=True) == "stopped"
+    assert probe.probe("A05-original", armed=True) == "deadline_exceeded"
     signed.client.execute_stream.assert_called_once()
     signed.client.query_capabilities.assert_called_once()
 
@@ -354,7 +429,7 @@ def test_disarm_before_worker_starts(signed, monkeypatch):
 
 def test_expired_deadline_before_dispatch(signed, monkeypatch):
     monkeypatch.setattr(probe, "monotonic", lambda: 5)
-    assert probe._exchange(signed.client, "HA10", probe._config(), 4) == "stopped"
+    assert probe._exchange(signed.client, "HA10", probe._config(), 4, start=3) == "deadline_exceeded"
     signed.client.execute_stream.assert_not_called()
 
 

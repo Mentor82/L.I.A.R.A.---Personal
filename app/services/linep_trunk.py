@@ -83,8 +83,22 @@ def load_key(path: str) -> tuple[int, bytes]:
     return key_id, key
 
 
-def acquire_lease(route: TrunkRoute, timeout: float) -> SessionBindEnvelope:
+class LeaseBudgetExceeded(TimeoutError):
+    """The remaining probe budget cannot accommodate the lease handshake."""
+
+
+def acquire_lease(route: TrunkRoute, timeout: float, *, deadline: float | None = None) -> SessionBindEnvelope:
     """HELLO -> matching INVITE -> ACK, using a connected UDP socket."""
+    activation_delay = 0.05
+
+    def udp_timeout():
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic() - activation_delay
+        if remaining <= 0:
+            raise LeaseBudgetExceeded
+        return min(timeout, remaining)
+
     identity = NodeEndpointIdentity(secrets.randbits(64) or 1, secrets.randbits(64) or 1, 1)
     hello = UdpControlDatagram(
         node_id=identity.node_id,
@@ -96,10 +110,17 @@ def acquire_lease(route: TrunkRoute, timeout: float) -> SessionBindEnvelope:
         tcp_port=route.port,
     )
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        udp.settimeout(timeout)
+        udp.settimeout(udp_timeout())
         udp.connect((route.host, route.control_port))
+        udp.settimeout(udp_timeout())
         udp.send(encode_control_datagram(hello))
-        invite = decode_control_datagram(udp.recv(128))
+        udp.settimeout(udp_timeout())
+        try:
+            invite = decode_control_datagram(udp.recv(128))
+        except socket.timeout:
+            if deadline is not None and time.monotonic() + activation_delay >= deadline:
+                raise LeaseBudgetExceeded from None
+            raise
         if invite is None or (
             invite.message_type != int(ControlMessageType.INVITE)
             or (invite.node_id, invite.runtime_id, invite.endpoint_id)
@@ -111,9 +132,13 @@ def acquire_lease(route: TrunkRoute, timeout: float) -> SessionBindEnvelope:
         hello.message_type = int(ControlMessageType.LEASE_ACK)
         hello.control_seq = 2
         hello.lease_token = invite.lease_token
+        udp.settimeout(udp_timeout())
         udp.send(encode_control_datagram(hello))
     # ACK has no reply. Let linepd's UDP loop activate the lease before TCP bind.
-    time.sleep(0.05)
+    udp_timeout()
+    time.sleep(activation_delay)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise LeaseBudgetExceeded
     return SessionBindEnvelope(identity, hello.control_epoch, invite.lease_token)
 
 
@@ -134,8 +159,8 @@ class TrunkClient(LiNePClient):
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
 
-    def bind(self) -> None:
-        self._binding = acquire_lease(self._route, self.timeout)
+    def bind(self, *, deadline: float | None = None) -> None:
+        self._binding = acquire_lease(self._route, self.timeout, deadline=deadline)
         self._send_all(encode_session_bind(self._binding))
         confirmation = decode_session_bind(self._recv_envelope())
         if confirmation is None or (
