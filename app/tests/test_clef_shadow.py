@@ -107,9 +107,13 @@ def signed(monkeypatch):
                             events=["ACCEPTED", "STARTED", "DATA", "COMPLETED"], data=response())
 
     def stream(req):
-        for kind in state.events:
-            yield SimpleNamespace(stream=req.stream, event_type=SimpleNamespace(name=kind),
-                                  payload=json.dumps(state.data))
+        for seq, kind in enumerate(state.events, 1):
+            yield sdk.EventEnvelope(
+                stream=req.stream, event_seq=seq, event_type=sdk.EventType[kind],
+                outcome=(sdk.TerminalOutcome.COMPLETED if kind == "COMPLETED"
+                         else sdk.TerminalOutcome.UNSPECIFIED),
+                payload=json.dumps(state.data) if kind == "DATA" else "",
+            )
     client.execute_stream.side_effect = stream
     return state
 
@@ -155,11 +159,80 @@ def test_wrong_descriptor(signed, field, value):
 @pytest.mark.parametrize("events", [
     ["FAILED"], ["ACCEPTED", "STARTED", "DATA"], ["ACCEPTED", "STARTED", "TOOL_CALL"],
     ["ACCEPTED", "STARTED", "DATA", "DATA", "COMPLETED"],
+    ["ACCEPTED", "STARTED", "DATA", "COMPLETED", "COMPLETED"],
+    ["DATA", "COMPLETED"], ["ACCEPTED", "STARTED", "DATA", "CANCELLED"],
 ])
 def test_incomplete_stream(signed, events):
     signed.events = events
     assert probe.probe("HA10") == "invalid_stream"
     signed.client.execute_stream.assert_called_once()
+
+
+@pytest.mark.parametrize("fault", ["FAILED", "CANCELLED", "UNSPECIFIED", "early", "foreign", "sequence"])
+def test_invalid_result_never_advises(signed, fault, caplog):
+    from linep.v0_2 import TerminalOutcome, StreamIdentity
+    original = signed.client.execute_stream.side_effect
+
+    def corrupt(req):
+        events = list(original(req))
+        if fault == "foreign":
+            events[2].stream = StreamIdentity(req.stream.request_id, req.stream.execution_id, 1)
+        elif fault == "sequence":
+            events[2].event_seq = 2
+        elif fault == "early":
+            events[2].outcome = TerminalOutcome.COMPLETED
+        else:
+            events[-1].outcome = TerminalOutcome[fault]
+        return events
+
+    signed.client.execute_stream.side_effect = corrupt
+    with caplog.at_level(logging.INFO):
+        assert probe.probe("A05-original") == "invalid_stream"
+    assert "suggest_recall" not in caplog.text
+    signed.client.execute_stream.assert_called_once()
+
+
+@pytest.mark.parametrize("armed,budget", [(True, 1.0), (False, 5.0)])
+@pytest.mark.parametrize("delta", [-0.001, 0, 0.001])
+def test_absolute_budget_includes_final_assessment(signed, monkeypatch, armed, budget, delta):
+    now = [10.25]
+    monkeypatch.setattr(probe, "monotonic", lambda: now[0])
+    monkeypatch.setattr(probe.settings, "clef_shadow_probe_case", "A05-original")
+    original = probe.assess
+
+    def assess(*args):
+        now[0] = 10 + budget + delta
+        return original(*args)
+
+    monkeypatch.setattr(probe, "assess", assess)
+    status = probe.probe("A05-original", armed=armed, queued_at=10)
+    assert signed.constructor.call_args.kwargs["timeout"] == budget - 0.25
+    assert status == ("suggest_recall" if delta < 0 else "stopped")
+    signed.client.execute_stream.assert_called_once()
+
+
+def test_expired_in_queue_does_not_connect(signed, monkeypatch):
+    monkeypatch.setattr(probe.settings, "clef_shadow_probe_case", "A05-original")
+    monkeypatch.setattr(probe, "monotonic", lambda: 11)
+    probe._run_once("A05-original", 10)
+    signed.constructor.assert_not_called()
+
+
+def test_data_does_not_extend_deadline(signed, monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr(probe, "monotonic", lambda: now[0])
+    monkeypatch.setattr(probe.settings, "clef_shadow_probe_case", "A05-original")
+    original = signed.client.execute_stream.side_effect
+
+    def delayed(req):
+        for event in original(req):
+            now[0] = 11.0 if event.event_seq == 4 else 10.9
+            yield event
+
+    signed.client.execute_stream.side_effect = delayed
+    assert probe.probe("A05-original", armed=True) == "stopped"
+    signed.client.execute_stream.assert_called_once()
+    signed.client.query_capabilities.assert_called_once()
 
 
 def test_no_retry_or_error_content(signed, caplog):

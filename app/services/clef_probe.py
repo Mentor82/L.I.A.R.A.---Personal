@@ -17,6 +17,8 @@ MODEL = "clef:cloud"
 # Explicit synthetic-only opt-in for a descriptor with an empty revision.
 UNVERSIONED = "unavailable"
 PROVIDER = "ollama-cloud-systemone-v1"
+ADVISOR_SECONDS = 1.0
+CLI_SECONDS = 5.0
 
 
 def _payload(case_id):
@@ -100,11 +102,11 @@ def _matches(client, revision):
 
 
 def _exchange(client, case_id, config, deadline, armed=False):
-    from linep.v0_2 import RequestEnvelope, RuntimeProfile, StreamIdentity
+    from linep.v0_2 import EventType, RequestEnvelope, RuntimeProfile, StreamIdentity, TerminalOutcome
 
     def stopped():
-        return (monotonic() >= deadline or _config() != config
-                or (armed and settings.clef_shadow_probe_case != case_id))
+        return (_config() != config or (armed and settings.clef_shadow_probe_case != case_id)
+                or monotonic() >= deadline)
 
     if stopped():
         return "stopped"
@@ -120,17 +122,24 @@ def _exchange(client, case_id, config, deadline, armed=False):
     if stopped():
         return "stopped"
     events = iter(client.execute_stream(request))
-    for expected in ("ACCEPTED", "STARTED", "DATA", "COMPLETED"):
+    order = (EventType.ACCEPTED, EventType.STARTED, EventType.DATA, EventType.COMPLETED)
+    for seq, expected in enumerate(order, 1):
         event = next(events, None)
         if stopped():
             return "stopped"
-        if event is None or event.event_type.name != expected or event.stream != request.stream:
+        outcome = TerminalOutcome.COMPLETED if expected == EventType.COMPLETED else TerminalOutcome.UNSPECIFIED
+        if (event is None or event.event_type != expected or event.stream != request.stream
+                or event.event_seq != seq or event.outcome != outcome):
             return "invalid_stream"
-        if expected == "DATA":
+        if expected == EventType.DATA:
             advice = _parse(event.payload)
-    if not _matches(client, config[-1]) or stopped():
+    if next(events, None) is not None:
+        return "invalid_stream"
+    if stopped() or not _matches(client, config[-1]):
         return "stopped"
     status = assess(baseline(CASES[case_id]), advice)
+    if stopped():
+        return "stopped"
     # Random per-probe stream numbers only. Never reuse chat or account IDs.
     logging.getLogger(__name__).info(
         "clef_shadow task=%s profile=DECISION provider=%s response_model=%s "
@@ -150,18 +159,25 @@ def _interrupt(sock):
         pass
 
 
-def probe(case_id, *, armed=False):
+def probe(case_id, *, armed=False, queued_at=None):
     """Fail closed. No untrusted provider output or exceptions in telemetry."""
     try:
+        start = monotonic() if queued_at is None else queued_at
+        deadline = start + (ADVISOR_SECONDS if armed else CLI_SECONDS)
         if not eligible(baseline(CASES[case_id])):
             return "excluded"
         config = _config()
         if not config or (armed and settings.clef_shadow_probe_case != case_id):
             return "disabled"
         from services.linep_trunk import TrunkClient, TrunkRoute
-        deadline = monotonic() + 1.0
-        with TrunkClient(TrunkRoute(*config[:4]), timeout=1.0) as client:
-            timer = Timer(max(0, deadline - monotonic()), _interrupt, args=(client._sock,))
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return "stopped"
+        with TrunkClient(TrunkRoute(*config[:4]), timeout=remaining) as client:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return "stopped"
+            timer = Timer(remaining, _interrupt, args=(client._sock,))
             timer.daemon = True
             timer.start()
             try:
@@ -177,9 +193,8 @@ _lock = Lock()
 _started = False
 
 
-def _run_once(case_id):
-    start = monotonic()
-    status = probe(case_id, armed=True)
+def _run_once(case_id, start):
+    status = probe(case_id, armed=True, queued_at=start)
     logging.getLogger(__name__).info(
         "clef_shadow mode=synthetic status=%s elapsed_ms=%d", status, (monotonic() - start) * 1000
     )
@@ -188,13 +203,14 @@ def _run_once(case_id):
 def schedule_once(case_id):
     """One synthetic probe per process, even on duplicate delivery or timeout."""
     global _started
+    start = monotonic()
     if settings.clef_shadow_probe_case != case_id or case_id not in CASES:
         return
     with _lock:
         if _started:
             return
         _started = True
-    Thread(target=_run_once, args=(case_id,), name="clef-shadow", daemon=True).start()
+    Thread(target=_run_once, args=(case_id, start), name="clef-shadow", daemon=True).start()
 
 
 def main():
@@ -203,8 +219,9 @@ def main():
     args = parser.parse_args()
     if args.probe:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
-        status = probe(args.probe)
-        print(f"mode=probe status={status}")
+        start = monotonic()
+        status = probe(args.probe, queued_at=start)
+        print(f"mode=probe status={status} elapsed_ms={int((monotonic() - start) * 1000)}")
         return 0 if status in {"suggest_recall", "unverified_no", "abstain"} else 1
     for name, case in CASES.items():
         decision = baseline(case)
