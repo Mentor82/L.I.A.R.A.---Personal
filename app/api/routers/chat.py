@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends, status, UploadFile, File,
 from uuid import UUID
 from pydantic import BaseModel
 from typing import Optional, List, Dict
+import asyncio
 import base64
 import subprocess
 import json
@@ -19,7 +20,7 @@ from liara_engine.nlp.reply_review import reply_review
 from liara_engine.nlp.task_continuation import continuation, is_text_resume
 from services.linep_provider import LinepOutputLimitError
 from services.recall_shadow import observe as observe_recall
-from services.clef_chat_shadow import message_snapshot, observe_chat
+from services.clef_chat_shadow import observe_message
 from services.chat_model_info import (
     estimate_ram_needed,
     recommended_for_system,
@@ -45,6 +46,7 @@ from services.tool_executor import get_tool_executor
 from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
 from services.clock_request import temporal_prompt
+from services.meeting_clarification import meeting_reply, needs_meeting_clarification
 from services.answer_quality import AnswerQuality
 from services.chat_tool_reply import format_tool_result, safe_reply
 from services.chat_reads import SUMMARY, read_context, read_plan
@@ -497,6 +499,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             message=request.message
         )
     
+    direct_model = "local"
     history = direct = user_prefs = snapshot = None
     try:
         if request.session_id and (MoodSystem.needs_context(request.message) or continuation(request.message)):
@@ -505,6 +508,16 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 request_db, request.session_id, user_id=current_user.id, limit=HISTORY_LIMIT
             )
         direct = local_reply(request.message, history=history)
+        if not (direct or request.attachments or request.context) and needs_meeting_clarification(request.message):
+            user_prefs = get_user_preferences(request_db, current_user.id)
+            snapshot = observe_message(
+                request.message, db=request_db, user_id=current_user.id, session_id=request.session_id,
+                history=history, memory_enabled=user_prefs.get("memory_enabled"), plain=True,
+            )
+            direct, direct_model = await asyncio.to_thread(
+                meeting_reply, request.message, current_user.id, user_prefs.get("custom_instructions"),
+                request.model or "task:fast",
+            )
         detector = get_intent_detector()
         plan = read_plan(request.message, request.attachments)
         skip_actions = direct or plan or is_text_resume(request.message)
@@ -663,7 +676,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 try:
                     _, new_mood = persist_local_turn(
                         mood_system, interaction_type, intensity, f"turn:{request.turn_id}",
-                        request.message, direct.text,
+                        request.message, direct.text, model=direct_model,
                     )
                 except DuplicateTurn as exc:
                     raise HTTPException(409, "Diese Nachricht wurde bereits beantwortet.") from exc
@@ -673,8 +686,8 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 new_mood = finish_mood(direct.text)
                 if request.session_id:
                     persist_chat_turn(request_db, request.session_id, current_user.id, request.message,
-                                      direct.text, model="local", mood=new_mood.value)
-            return ChatResponse(response=direct.text, model_used="local",
+                                      direct.text, model=direct_model, mood=new_mood.value)
+            return ChatResponse(response=direct.text, model_used=direct_model,
                                 intent=direct.intent, mood=new_mood.value)
 
         # 4. Bestätigung oder Rückfrage direkt an den Nutzer zurückgeben
@@ -730,12 +743,10 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             user_prefs = get_user_preferences(db, current_user.id)
 
         plain = not (direct or request.attachments or request.context or action_result or plan)
-        snapshot = message_snapshot(
+        snapshot = observe_message(
             request.message, db=request_db, user_id=current_user.id, session_id=request.session_id,
             history=history, memory_enabled=user_prefs.get("memory_enabled"), plain=plain,
         )
-        observe_chat(request.message, route="message", history=snapshot, session_verified=snapshot is not None,
-                     memory_enabled=user_prefs.get("memory_enabled"), plain=plain)
 
         personality_instructions_block = "\n\n".join((
             build_personality_and_instructions_block(

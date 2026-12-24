@@ -25,6 +25,7 @@ from services.cluster_info import cluster_configured
 from services.ollama_capabilities import model_supports_tools, get_model_num_predict
 from liara_engine.actions.local_reply import local_reply
 from services.tool_executor import get_tool_executor
+from services.meeting_clarification import meeting_reply
 from services.tool_parser import ToolCall
 from services.tool_run import PLAN, ToolRun
 from services.chat_reads import SUMMARY, model_result, read_plan
@@ -98,6 +99,7 @@ async def stream_ollama_response(
     reply_prompt_id=None,
     shadow_concept_calls=None,
     shadow_plain_chat=False,
+    meeting_clock=False,
 ) -> AsyncGenerator[str, None]:
     """Streame Ollama-Response via Server-Sent Events."""
     use_cluster = cluster_configured()
@@ -170,7 +172,7 @@ async def stream_ollama_response(
         observe_chat(message, history=shadow_history, memory_enabled=memory_enabled,
                      session_verified=bool(user_id and session_id), plain=shadow_plain_chat and not direct)
         observe_recall(message, history=shadow_history,
-                       local=bool(direct), memory_enabled=memory_enabled,
+                       local=bool(direct or meeting_clock), memory_enabled=memory_enabled,
                        session_verified=bool(user_id and session_id), stream_calls=shadow_concept_calls)
     if direct:
         model = "local"
@@ -181,7 +183,7 @@ async def stream_ollama_response(
     mood_modifier = mood_snapshot["modifier"]
 
     keyed_local = (
-        direct is not None and user_id is not None and session_id is not None
+        (direct is not None or meeting_clock) and user_id is not None and session_id is not None
         and (turn_id is not None or user_message_id is not None)
     )
     if not keyed_local and user_id is not None and session_id is not None and user_message_id is None:
@@ -240,6 +242,9 @@ async def stream_ollama_response(
         )
 
     try:
+        if meeting_clock:
+            _check_lock_held()
+            direct, model = await asyncio.to_thread(meeting_reply, message, user_id, custom_instructions, model)
         metadata = {'type': 'metadata', 'model': model, 'mood': mood_snapshot["mood"]}
         if current and reply_to_id is None:
             metadata['resumed_reply'] = {
@@ -258,7 +263,7 @@ async def stream_ollama_response(
                 try:
                     saved_id, _ = await asyncio.to_thread(
                         persist_local_turn, mood_system, interaction_type, intensity, turn_key,
-                        message, direct.text, user_message_id=user_message_id,
+                        message, direct.text, model=model, user_message_id=user_message_id,
                         memory_enabled=memory_enabled, personality=personality,
                     )
                 except DuplicateTurn:

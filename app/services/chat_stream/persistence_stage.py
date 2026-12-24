@@ -271,7 +271,7 @@ class DuplicateTurn(Exception):
 
 
 def persist_local_turn(mood_system, interaction, intensity, turn_key, message, answer,
-                       *, user_message_id=None, memory_enabled=False, personality=None):
+                       *, user_message_id=None, memory_enabled=False, personality=None, model="local"):
     """Record a keyed local response atomically across both chat transports."""
     user_id, session_id = mood_system.user_id, mood_system.session_id
     inserted_user = user_message_id is None
@@ -288,9 +288,9 @@ def persist_local_turn(mood_system, interaction, intensity, turn_key, message, a
         def insert(role, content):
             return db.execute(text("""
                 INSERT INTO chat_messages (user_id, session_id, role, content, model, mood, timestamp)
-                VALUES (:uid, :sid, :role, :content, 'local', :mood, CURRENT_TIMESTAMP)
+                VALUES (:uid, :sid, :role, :content, :model, :mood, CURRENT_TIMESTAMP)
                 RETURNING id
-            """), dict(uid=user_id, sid=session_id, role=role, content=content, mood=target.value)).scalar_one()
+            """), dict(uid=user_id, sid=session_id, role=role, content=content, model=model, mood=target.value)).scalar_one()
 
         if inserted_user:
             user_message_id = insert("user", message)
@@ -303,9 +303,9 @@ def persist_local_turn(mood_system, interaction, intensity, turn_key, message, a
         snapshot = {"mood": target.value, "intensity": intensity}
         try:
             if inserted_user:
-                _remember_user(user_id, session_id, user_message_id, message, "local", snapshot)
+                _remember_user(user_id, session_id, user_message_id, message, model, snapshot)
             _remember_assistant(user_id, session_id, user_message_id, assistant_id, answer,
-                                "local", snapshot, personality, False, False)
+                                model, snapshot, personality, False, False)
         except Exception:
             logger.exception("Memory processing failed after committed local turn")
     return assistant_id, target

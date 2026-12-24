@@ -29,6 +29,7 @@ from api.models.base_models import User
 from api.models.mood_state import MoodHistoryEntry
 from liara_engine.actions.action_executor import ActionExecutor
 from liara_engine.actions.local_reply import local_reply
+from services.meeting_clarification import needs_meeting_clarification
 from liara_engine.actions.intent_detector import get_intent_detector
 from liara_engine.actions.note_intent import note_intent
 from liara_engine.actions.task_intent import task_intent
@@ -147,7 +148,12 @@ async def stream_chat(
         # Resolve context before recording a rating or starting any tools.
         previous = load_canonical_history(db, request.session_id, user_id=current_user.id, limit=1)
         direct = local_reply(request.message, history=previous)
-    if not direct and request.session_id and user_prefs['memory_enabled']:
+    meeting_clock = (
+        not (direct or request.context or request.images) and request.reply_to_id is None
+        and request.reply_prompt_id is None and request.partial_reply is None
+        and needs_meeting_clarification(request.message)
+    )
+    if not (direct or meeting_clock) and request.session_id and user_prefs['memory_enabled']:
         try:
             neo4j_outcome = get_neo4j_service()
             last_assistant_id = neo4j_outcome.get_last_assistant_message_id(current_user.id, request.session_id)
@@ -181,7 +187,7 @@ async def stream_chat(
     action_intent = None
     action_result = None
 
-    skip_actions = direct or is_text_resume(request.message) or read_plan(request.message, request.images)
+    skip_actions = direct or meeting_clock or is_text_resume(request.message) or read_plan(request.message, request.images)
     if not skip_actions and needs_web_search:
         search_intent = get_embedding_service().detect_intent(request.message)
 
@@ -216,13 +222,13 @@ async def stream_chat(
                 action_result = await executor.execute_list_notes(current_user.id, request.message)
 
     enhanced_context = request.context or ""
-    location_context = None if direct else get_location_context(db, current_user.id)
+    location_context = None if direct or meeting_clock else get_location_context(db, current_user.id)
     if location_context:
         enhanced_context += location_context
 
     concept_calls = 0
     relevant_concepts = None
-    if not direct and user_prefs['memory_enabled']:
+    if not (direct or meeting_clock) and user_prefs['memory_enabled']:
         try:
             concept_calls += 1
             relevant_concepts = get_relevant_context(user_id=current_user.id, query_text=request.message, limit=5)
@@ -360,6 +366,7 @@ async def stream_chat(
             action_result=action_result,
             memory_context=relevant_concepts,
             shadow_concept_calls=concept_calls,
+            meeting_clock=meeting_clock,
             shadow_plain_chat=bool(session_id and session_id == request.session_id and not (
                 request.context or request.images or used_tools or request.reply_to_id
                 or request.reply_prompt_id or request.partial_reply)),

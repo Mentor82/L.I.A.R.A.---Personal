@@ -107,6 +107,15 @@ def message_snapshot(message, *, db, user_id, session_id, memory_enabled, plain,
         return None
 
 
+def observe_message(message, *, db, user_id, session_id, history, memory_enabled, plain):
+    """Reuse the pre-turn snapshot in both normal chat observers."""
+    snapshot = message_snapshot(message, db=db, user_id=user_id, session_id=session_id,
+                                history=history, memory_enabled=memory_enabled, plain=plain)
+    observe_chat(message, route="message", history=snapshot, session_verified=snapshot is not None,
+                 memory_enabled=memory_enabled, plain=plain)
+    return snapshot
+
+
 def _signal(message, history):
     if history is None:
         return None
