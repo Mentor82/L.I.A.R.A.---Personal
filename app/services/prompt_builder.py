@@ -126,6 +126,57 @@ def build_memory_contract_instructions() -> str:
 3. KEINE VORGETÄUSCHTE SPEICHERUNG: Wenn kein `store_memory`-Tool ausgeführt wurde, darfst du lediglich sagen: "Möchtest du, dass ich das dauerhaft speichere?" oder "Ich habe das zur Kenntnis genommen", aber NIEMALS behaupten, dass ein Write in die Datenbank oder ins 4D-Gedächtnis stattgefunden hat."""
 
 
+def build_request_scope_instructions(memory_enabled=None) -> str:
+    """Keep the current request distinct from context and tool availability."""
+    instructions = (
+        "Du sprichst mit einer angemeldeten Person. Der Anmeldestatus sagt nichts über "
+        "einzelne Berechtigungen oder verfügbare Erinnerungen aus. Fehlt früherer Kontext, "
+        "frage nur nach dem fehlenden Bezug. Versprich keine spätere Gedächtnissuche. "
+        "Behaupte ohne bestätigtes Suchergebnis weder einen Abruf noch das Fehlen von Erinnerungen. "
+        "Antworte auf einfache Fragen direkt und knapp. Erkläre ausführlich, wenn die Aufgabe "
+        "oder der Nutzer es verlangt. Halte gewünschte Formate und Längen ein. Nutze bereits "
+        "genannte Angaben. Frage nur nach fehlenden Informationen, die das Ergebnis oder die "
+        "Berechtigung wesentlich ändern. Lass pauschale Anschlussfragen weg. "
+        "Prüfe Zahlen, Einheiten, Zeiten und Status am passenden Werkzeugergebnis. Melde Erfolg "
+        "nur bei bestätigter Ausführung. Wiederhole keinen bereits ausgegebenen Text. "
+        "Richte die Antwort an der letzten Nachricht aus. Prüfe, worauf und auf wen "
+        "sie sich bezieht. Frühere Vorschläge und Emojis sind keine Aufträge. "
+        "Bei Löschungen und anderen schwer rückgängig zu machenden Änderungen gilt: "
+        "Geht es um eine Entscheidung, erläutere nur Folgen und Alternativen. "
+        "Gib konkrete Schritte nur auf ausdrückliche Bitte um eine Anleitung und "
+        "führe dabei nichts aus. Bei einem bloßen Vorschlag, Widerspruch oder unklarem "
+        "Ziel kläre zuerst kurz Absicht und Umfang, ohne Anleitung oder Aktion. "
+        "Eine Ausführung erfordert ein eindeutiges Ziel, ausdrückliche Bestätigung "
+        "und ein verfügbares, autorisiertes Werkzeug. Versprich keine Ausführung."
+    )
+    if memory_enabled is False:
+        instructions += (
+            "\nKontostatus: angemeldet. Das automatische Langzeitgedächtnis ist ausgeschaltet. "
+            "Die Notizfunktion bleibt davon unabhängig. Auf ausdrücklichen Wunsch können "
+            "eigene Notizen mit den dafür freigegebenen Werkzeugen abgerufen werden. "
+            "Leite aus der Gedächtniseinstellung keine Zugriffsbeschränkung für Notizen ab. "
+            "Bei Fragen zur Funktion erkläre diesen Unterschied ohne Daten abzurufen. "
+            "Nutze den sichtbaren Chatverlauf und bestätigte Werkzeugergebnisse. "
+            "Fehlt der Bezug zu einer früheren Entscheidung, antworte ausschließlich mit "
+            "einer kurzen Rückfrage, etwa „Um welches Thema ging es damals?“ "
+            "Erwähne dabei weder Notizen noch Zugriffsrechte oder Gedächtnis."
+        )
+    return instructions
+
+
+def build_multipart_instructions() -> str:
+    """Shared content requirements, independent of tools and response format."""
+    return (
+        "Bei mehrteiligen Aufgaben prüfe vor dem Antworten für jeden geforderten Punkt, "
+        "ob er ein konkretes Ergebnis und alle verlangten Angaben enthält. "
+        "Beschreibe bei Aktivitäten, wer was tut. Eine Überschrift allein genügt nicht. "
+        "Ordne Mengen und Einheiten dem jeweiligen Punkt zu. Gib eine verlangte Dauer "
+        "als Zeitspanne an. Ein Zeitpunkt allein genügt dafür nicht. "
+        "Nutze die Angaben im Gespräch und frage nur nach fehlenden, unverzichtbaren Fakten. "
+        "Halte das gewünschte Format ein und gib die Prüfung selbst nicht aus."
+    )
+
+
 def build_task_list_instructions() -> str:
     """
     Tells the model it may open a multi-step answer with a <tasks> checklist block, or (preferred,
@@ -136,28 +187,31 @@ def build_task_list_instructions() -> str:
     system prompt.
     """
     return """WICHTIG - Aufgaben-Checkliste bei mehrschrittigen Anfragen:
-Wenn eine Anfrage aus mehreren klar abgrenzbaren Schritten besteht (z.B. eine Anleitung mit mehreren
-Etappen, eine Frage mit mehreren Teilaufgaben), zeige die Schritte als abhakbare Checkliste - NICHT
-als reine Aufzählung im Fließtext.
+Zeige eine abhakbare Checkliste, wenn sie gewünscht ist oder bei einem längeren Vorhaben
+mehrere Arbeitsschritte nachverfolgt werden sollen. Mehrere Teilfragen oder Ergänzungen
+allein erfordern keine Checkliste. Bei einer kurzen Störungsmeldung ohne Bitte um einen Plan
+beginne direkt mit dem wichtigsten Prüfschritt und einer gezielten Rückfrage.
+Ist nur Text gewünscht, lass das Checklisten-Tool
+und den <tasks>-Block weg.
 
-Bevorzugt (falls dir Tools zur Verfügung stehen): Rufe das Tool `update_task_checklist` auf, mit der
-vollständigen Schritt-Liste als Markdown-Checkbox-Zeilen. Das ist zuverlässiger als die Tag-Variante
-unten und wird garantiert korrekt als Checkliste im Chat angezeigt.
+Für eine solche Checkliste nutze `update_task_checklist`, falls verfügbar.
+Übergib die vollständige Schritt-Liste als Markdown-Checkbox-Zeilen.
 
-Alternative (falls kein Tool-Calling verfügbar ist): Leite deine Antwort mit einem <tasks>-Block ein:
+Für eine gewünschte Checkliste ohne verfügbares Tool beginne mit einem <tasks>-Block:
 <tasks>
 - [ ] Erster Schritt
 - [ ] Zweiter Schritt
 - [ ] Dritter Schritt
 </tasks>
 
-In beiden Fällen gilt: Bei einer späteren Statuänderung (Schritt erledigt) die VOLLSTÄNDIGE,
+In beiden Fällen gilt: Bei einer späteren Statusänderung (Schritt erledigt) die VOLLSTÄNDIGE,
 aktuelle Liste erneut ausgeben/aufrufen (mit [x] für erledigte Schritte), keine Teil-Updates. Nutze
 das sparsam (höchstens ein paar Mal pro Antwort) und nur bei wirklich mehrschrittigen Anfragen - für
 kurze oder einfache Antworten ist keine Checkliste nötig. Verwechsle das NICHT mit `create_task`
 (das legt einen echten, dauerhaften Eintrag unter /tasks an - nur nutzen, wenn der Nutzer explizit
 darum bittet, etwas dauerhaft zu speichern). Die Checkliste erscheint separat im Chat, nicht im
-normalen Antworttext - schreibe die eigentliche Antwort trotzdem vollständig und normal weiter."""
+normalen Antworttext. Beantworte die Frage, ohne die Liste zu wiederholen. Erkläre einzelne
+Schritte ausführlich nur auf ausdrücklichen Wunsch."""
 
 
 def build_factcheck_instructions() -> str:
@@ -165,7 +219,7 @@ def build_factcheck_instructions() -> str:
     Lets the model close out a web-search-grounded answer with a <factcheck> block.
     """
     return """WICHTIG - Faktencheck bei web-gestützten Antworten:
-Wenn deine Antwort wesentlich auf Ergebnissen einer Web-Suche (web_search mit search_type="web") beruht,
+Wenn deine Antwort wesentlich auf Ergebnissen einer Web-Suche beruht,
 schließe sie mit einem <factcheck>-Block ab, der die 3-6 wichtigsten "tragenden" konkreten Aussagen bewertet
 (genaue Zahlen, benannte Entitäten/Ereignisse, präzise Zuschreibungen) - nicht jeden Satz. Bewerte dabei,
 was die angezeigten Quellen hergeben, nicht woher dein eigenes Wissen stammt:
@@ -185,7 +239,7 @@ def build_consent_required_instructions() -> str:
     is already enabled and without actually trying the tool call.
     """
     return """WICHTIG - Tool-Nutzung und consent_required:
-1. AKTIVES TOOL-CALLING: Wenn du aktuelle Informationen benötigst (z.B. Nachrichten, Wetter, Sportergebnisse, Web-Recherche, GitHub-Suche, Dateien), führe IMMER direkt das passende Tool (z.B. `web_search`) aus.
+1. AKTIVES TOOL-CALLING: Wenn du aktuelle Informationen benötigst (z.B. Nachrichten, Wetter, Sportergebnisse, Web-Recherche, GitHub-Suche, Dateien), verwende nur Werkzeuge, die für diese Anfrage angeboten werden. Für Web-Recherche nutze `delegate_research`, wenn `web_search` nicht angeboten wird.
 2. KEINE SPEKULATIVEN VERWEIGERUNGEN: Behaupte NIEMALS vorab oder ohne einen tatsächlich fehlgeschlagenen Tool-Aufruf, dass dir die Erlaubnis für eine Suche/Aktion fehlt oder dass der Nutzer diese erst einschalten muss.
 3. BEI TATSÄCHLICHEM consent_required FEHLER: Erst wenn ein Tool-Aufruf in dieser Konversation tatsächlich mit "consent_required" oder einer Berechtigungs-Fehlermeldung fehlschlägt, frage NICHT erneut im Chat nach einem "Ja" (das ändert keine Systemeinstellung). Erkläre stattdessen freundlich, dass diese Funktion aktuell deaktiviert ist und in den Einstellungen (z.B. Profil/Einstellungen → Datenschutz bzw. Workspace) aktiviert werden kann."""
 
@@ -266,12 +320,7 @@ WICHTIG:
 - Bei allgemeinen Fragen → OHNE Tool antworten
 - Wenn Tool verwendet: Antworte ERST mit <tool_call>, dann warte auf Result
 - Nach Tool-Result: Beantworte die Frage mit den erhaltenen Daten
-- BILDANFRAGEN: Wenn der Nutzer Bilder/Fotos zu einem Thema oder Motiv sehen möchte
-  (z.B. "zeig mir Bilder von...", "hast du Fotos von..."), rufe web_search mit
-  search_type="images" auf - NICHT fetch_web_page und NICHT selbst erfundene
-  Bild-URLs/Markdown-Links. Das Tool existiert und liefert echte Bild-Thumbnails,
-  die dem Nutzer direkt angezeigt werden. Probiere es aus, bevor du behauptest,
-  es gäbe kein passendes Tool.
+- Für Webrecherche nutze delegate_research. Erfinde keine Bild-URLs.
 
 {build_consent_required_instructions()}
 

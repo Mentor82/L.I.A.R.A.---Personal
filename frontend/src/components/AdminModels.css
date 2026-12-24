@@ -1,0 +1,69 @@
+.admin-models {
+  color: var(--color-text);
+  padding: clamp(1rem, 3vw, 2rem);
+  max-width: 64rem;
+  margin: auto;
+}
+
+.admin-models h1 { font-size: 1.65rem; }
+.admin-models p { margin: 1rem 0; line-height: 1.5; }
+.admin-models [role="alert"] { border-left: 3px solid var(--color-danger); padding-left: 1rem; }
+.admin-models ul { list-style: none; padding: 0; }
+
+.admin-models :is(.model-actions, li) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.85rem 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.admin-models strong { flex: 1; overflow-wrap: anywhere; }
+.admin-models .model-actions button { margin-left: auto; }
+.admin-models :is(a, button) {
+  padding: 0.55rem 0.9rem;
+  border: 1px solid var(--color-border);
+  border-radius: 0.6rem;
+  color: inherit;
+  background: var(--bg-card);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: none;
+}
+
+.admin-models :is(a[aria-current], a:hover, button:enabled:hover) {
+  color: #fff;
+  background: #5141ae;
+}
+
+.admin-models button:disabled { opacity: 0.65; cursor: default; }
+
+.admin-models .model-progress {
+  background: var(--bg-card);
+  border: 1px solid var(--color-border);
+  border-radius: 0.75rem;
+  padding: 1rem;
+  margin-block: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.admin-models progress {
+  display: block;
+  width: 100%;
+  height: 1rem;
+  accent-color: #7863da;
+  margin-block: 0.6rem;
+}
+
+.admin-models .model-metrics {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-models .model-progress button { margin-top: 0.8rem; }
+.admin-models button.model-danger { border-color: var(--color-danger); }
+.admin-models button.model-danger:enabled:hover { background: #ad2338; color: white; }

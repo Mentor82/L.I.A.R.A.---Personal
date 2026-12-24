@@ -13,7 +13,8 @@ import { LinkNode } from '@lexical/link';
 import { $generateHtmlFromNodes, $generateNodesFromDOM } from '@lexical/html';
 import { $getRoot, $insertNodes, $getSelection, $isRangeSelection, $createParagraphNode, FORMAT_TEXT_COMMAND } from 'lexical';
 import { $setBlocksType } from '@lexical/selection';
-import { useEffect, useState } from 'react';
+import { cleanNoteHtml } from '../utils/noteHtml';
+import { useState } from 'react';
 import './LexicalEditor.css';
 
 // Toolbar Component
@@ -179,11 +180,11 @@ function ToolbarPlugin() {
         <div className="lexical-preview">
           <div className="preview-header">
             <span>Vorschau</span>
-            <button onClick={togglePreview} className="preview-close">✕</button>
+            <button type="button" onClick={togglePreview} className="preview-close">✕</button>
           </div>
           <div 
             className="preview-content"
-            dangerouslySetInnerHTML={{ __html: previewHtml }}
+            dangerouslySetInnerHTML={{ __html: cleanNoteHtml(previewHtml) }}
           />
         </div>
       )}
@@ -192,23 +193,8 @@ function ToolbarPlugin() {
 }
 
 // HTML Conversion Plugin
-function HtmlPlugin({ initialHtml, onChange }) {
+function HtmlPlugin({ onChange }) {
   const [editor] = useLexicalComposerContext();
-
-  // Load initial HTML
-  useEffect(() => {
-    if (initialHtml) {
-      editor.update(() => {
-        const parser = new DOMParser();
-        const dom = parser.parseFromString(initialHtml, 'text/html');
-        const nodes = $generateNodesFromDOM(editor, dom);
-        const root = $getRoot();
-        root.clear();
-        $insertNodes(nodes);
-      });
-    }
-  }, [editor, initialHtml]);
-
   return (
     <OnChangePlugin
       onChange={(editorState) => {
@@ -225,6 +211,13 @@ function HtmlPlugin({ initialHtml, onChange }) {
 export default function LexicalEditor({ value = '', onChange, placeholder = 'Notiz-Inhalt eingeben...' }) {
   const editorConfig = {
     namespace: 'LiaraNotesEditor',
+    // Lexical runs this once on mount. Re-importing every onChange resets selection and history.
+    editorState: value ? (editor) => {
+      const dom = new DOMParser().parseFromString(cleanNoteHtml(value), 'text/html');
+      const nodes = $generateNodesFromDOM(editor, dom);
+      $getRoot().select();
+      $insertNodes(nodes);
+    } : undefined,
     theme: {
       paragraph: 'lexical-paragraph',
       heading: {
@@ -278,7 +271,7 @@ export default function LexicalEditor({ value = '', onChange, placeholder = 'Not
           />
           <HistoryPlugin />
           <ListPlugin />
-          <HtmlPlugin initialHtml={value} onChange={onChange} />
+          <HtmlPlugin onChange={onChange} />
         </div>
       </div>
     </LexicalComposer>

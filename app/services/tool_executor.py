@@ -5,16 +5,21 @@ Automatische Ausführung von Tool-Calls mit Privacy-Checks
 import asyncio
 import logging
 import time
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 
 from sqlalchemy import text
 
 from core.database import SessionLocal
+from services.tool_run import READS
+from liara_engine.actions.local_reply import local_reply
+from liara_engine.actions.note_intent import note_details, note_intent
 from services.tool_registry import get_tool_registry, ToolDefinition
 from services.tool_parser import ToolCall
+from services.clock_request import canonical_format, clock_parameters, read_clock
 from services.web_search_service import get_web_search_service
 from services.location_service import get_location_service
+from services.search_tools import SearchToolsMixin
 from services.search_broker import get_search_broker
 from services.web_safety.proxy_sandbox import get_proxy_sandbox
 from services import session_workspace
@@ -26,14 +31,6 @@ WORKSPACE_AGENT_TOOLS = (
     "workspace_propose_dependency_change", "delegate_code_task",
 )
 
-# How many top SearXNG results get a real fetch-and-extract enrichment pass
-# via the (SSRF-hardened) ProxySandbox - each one is a real HTTP request with
-# its own timeout, not just a cheap snippet lookup, but they run concurrently
-# (see asyncio.gather below) so this costs ~one fetch's wall-clock time
-# regardless of N.
-WEB_SEARCH_ENRICH_TOP_N = 10
-WEB_SEARCH_SOURCE_TEXT_CAP = 2000
-
 logger = logging.getLogger(__name__)
 
 
@@ -42,7 +39,7 @@ class ToolExecutionError(Exception):
     pass
 
 
-class ToolExecutor:
+class ToolExecutor(SearchToolsMixin):
     """Führt Tool-Calls automatisch aus"""
     
     def __init__(self):
@@ -57,7 +54,10 @@ class ToolExecutor:
         tool_call: ToolCall,
         user_id: int,
         check_consent: bool = True,
-        session_id: Optional[int] = None
+        session_id: Optional[int] = None,
+        *,
+        user_message: Optional[str] = None,
+        custom_instructions: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Führt Tool-Call aus
@@ -66,6 +66,7 @@ class ToolExecutor:
             tool_call: Der auszuführende Tool-Call
             user_id: User-ID für Privacy-Checks
             check_consent: Ob Consent geprüft werden soll
+            user_message: Unveränderte Nutzereingabe der Chatroute, getrennt von Modellparametern.
             session_id: Aktuelle Chat-Session, nötig für die workspace_*-Tools.
                 Kommt ausschließlich vom Aufrufer (chat_streaming.py's eigener,
                 serverseitig bekannter session_id) - das Modell selbst liefert
@@ -91,6 +92,20 @@ class ToolExecutor:
         persist_assistant_turn()/store_memory_async() already use for
         the same reason.
         """
+        # Only the router supplies the original text, never the model's arguments.
+        # This guard is independent of the optional privacy consent check.
+        if user_message is not None and local_reply(user_message):
+            return self._error_result(tool_call.tool_name, "Kein Auftrag für dieses Werkzeug")
+        if tool_call.tool_name == "create_note" and (user_message is not None or session_id is not None):
+            if note_intent(user_message or "") != "create_note":
+                return self._error_result(tool_call.tool_name, "Kein Auftrag für eine Notiz")
+            expected = note_details(user_message)
+            if "clarification" in expected or any(
+                key not in expected or value != expected[key]
+                for key, value in tool_call.parameters.items()
+            ):
+                return self._error_result(tool_call.tool_name, "Notiz weicht vom Auftrag ab")
+
         # Tool aus Registry holen
         tool_def = self.registry.get_tool(tool_call.tool_name)
 
@@ -116,10 +131,11 @@ class ToolExecutor:
         validation_error = self._validate_parameters(tool_call, tool_def)
         if validation_error:
             logger.warning("Tool validation failed for '%s': %s (parameters: %s)", tool_call.tool_name, validation_error, tool_call.parameters)
-            return self._error_result(
-                tool_call.tool_name,
-                validation_error
-            )
+            return {
+                **self._error_result(tool_call.tool_name, validation_error),
+                "parameter_error": True,
+                "hint": "Nur das ungültige Argument anhand der Nutzervorgaben korrigieren. Fehlende Angaben erfragen.",
+            }
 
         if tool_def.name in WORKSPACE_AGENT_TOOLS and session_id is None:
             logger.warning("Workspace tool '%s' called without active session_id", tool_call.tool_name)
@@ -133,7 +149,14 @@ class ToolExecutor:
             logger.info("Executing tool '%s' for user_id=%s, session_id=%s with params: %s", tool_call.tool_name, user_id, session_id, tool_call.parameters)
 
             start = time.monotonic()
-            result = await self._execute_tool(tool_def, tool_call.parameters, user_id, session_id)
+            params = tool_call.parameters
+            if tool_def.name == "get_current_time" and user_message:
+                params = clock_parameters(params, user_message, custom_instructions or "")
+                if "timezone" not in params and user_id:
+                    location = await asyncio.to_thread(self._get_user_location, user_id)
+                    if location and location.get("consent_given") and location.get("timezone"):
+                        params["timezone"] = location["timezone"]
+            result = await self._execute_tool(tool_def, params, user_id, session_id)
             elapsed_ms = int((time.monotonic() - start) * 1000)
 
             # Normalize inner-error-as-outer-success (issue #14): several
@@ -275,6 +298,11 @@ class ToolExecutor:
             return self._execute_workspace_propose_dependency(user_id, session_id, parameters)
 
         # 📅 Productivity & Memory Tools (Notes, Tasks, Calendar, 4D Memory)
+        if tool_def.name in READS:
+            # Each worker opens and closes its own database session.
+            return await asyncio.to_thread(
+                execute_productivity_tool, tool_def.name, user_id, parameters, session_id=session_id
+            )
         prod_res = execute_productivity_tool(tool_def.name, user_id, parameters, session_id=session_id)
         if prod_res is not None:
             return prod_res
@@ -372,154 +400,6 @@ class ToolExecutor:
             "message": "Vorschlag wurde erstellt. Der Nutzer muss ihn im Workspace-Tab annehmen, bevor das Paket tatsächlich installiert/entfernt wird.",
         }
 
-    async def _execute_web_search(self, params: Dict[str, Any]) -> Dict:
-        """Führt Web-Suche aus"""
-        query = params.get("query")
-        search_type = params.get("search_type", "instant")
-        language = params.get("language", "de")
-
-        if search_type == "web":
-            policy = params.get("policy", "general")
-            return await self._execute_web_search_general(query, language, policy)
-
-        if search_type == "images":
-            return await self._execute_image_search(query, language)
-
-        if search_type == "wikipedia":
-            result = await self.web_search.search_wikipedia(query, language)
-        else:
-            result = await self.web_search.search_instant_answer(query)
-
-        # Formatiere für LLM-Konsum
-        return {
-            "query": query,
-            "type": search_type,
-            "summary": self._format_search_result(result),
-            "raw": result
-        }
-
-    async def _execute_web_search_general(self, query: str, language: str, policy: str = "general") -> Dict:
-        """
-        General/research-style web search (issue #4 phase 1) - SearXNG via
-        SearchBroker for discovery, then real fetch-and-extract enrichment
-        of the top few results via the (SSRF-hardened) ProxySandbox, so the
-        model gets actual source text with URL/title/retrieval time instead
-        of just a short snippet. Degrades gracefully (empty sources list,
-        not an exception) if SearXNG is unreachable - the caller/model
-        should be able to say "couldn't find anything" rather than the
-        whole tool call failing.
-
-        policy="fresh" (issue #4 phase 2) re-sorts by publish date instead
-        of SearXNG's relevance order - dated results first, most recent
-        first, undated ones pushed to the end rather than dropped (a
-        result having no known date doesn't mean it's wrong, just that
-        recency can't be claimed for it).
-        """
-        broker_results = await self.search_broker.search(query, language=language)
-
-        if policy == "fresh":
-            broker_results = self._sort_by_freshness(broker_results)
-
-        to_enrich = broker_results[:WEB_SEARCH_ENRICH_TOP_N]
-
-        # fetch_safe() is a synchronous, blocking call (real HTTP request,
-        # up to its own 10s timeout) - run each in a thread, concurrently,
-        # so this doesn't block the event loop for every other request this
-        # worker is serving, and so N sources cost ~one fetch's worth of
-        # wall-clock time instead of N times that.
-        fetched_pages = await asyncio.gather(
-            *[asyncio.to_thread(self.proxy_sandbox.fetch_safe, item["url"]) for item in to_enrich],
-            return_exceptions=True
-        )
-
-        sources = []
-        for item, fetched in zip(to_enrich, fetched_pages):
-            if isinstance(fetched, Exception) or fetched.get("error"):
-                # Fetch failed for this one source (blocked, timed out,
-                # non-HTML, etc.) - fall back to just the search snippet
-                # rather than dropping the source entirely.
-                text = item.get("snippet", "")
-                title = item.get("title", "")
-            else:
-                text = fetched.get("text_content", "")[:WEB_SEARCH_SOURCE_TEXT_CAP]
-                title = item.get("title") or fetched.get("title", "")
-
-            sources.append({
-                "url": item["url"],
-                "title": title,
-                "domain": item.get("domain", ""),
-                "published_at": item.get("published_at"),
-                "dated": bool(item.get("published_at")),
-                "retrieved_at": datetime.utcnow().isoformat(),
-                "source_type": "search_result",
-                "text": text,
-                "search_rank": item.get("rank")
-            })
-
-        summary = (
-            f"{len(sources)} Quelle(n) gefunden für '{query}'." if sources
-            else f"Keine Ergebnisse für '{query}' gefunden (Suche nicht verfügbar oder keine Treffer)."
-        )
-        undated_count = sum(1 for s in sources if not s["dated"])
-        if policy == "fresh" and undated_count:
-            summary += (
-                f" Hinweis: {undated_count} von {len(sources)} Quelle(n) haben kein bekanntes "
-                "Veröffentlichungsdatum - nicht als Beleg für aktuelle Ereignisse werten."
-            )
-
-        return {
-            "query": query,
-            "type": "web",
-            "sources": sources,
-            "summary": summary
-        }
-
-    async def _execute_image_search(self, query: str, language: str) -> Dict:
-        """
-        Image-category search via the same SearchBroker/SearXNG instance as
-        the general web search - see SearchBroker.search_images(). Unlike
-        web_search_general, there's no fetch-and-extract enrichment step
-        here (nothing to fetch text from), so this is just a direct
-        pass-through of the broker's normalized results.
-        """
-        images = await self.search_broker.search_images(query, language=language)
-
-        summary = (
-            f"{len(images)} Bild(er) gefunden für '{query}'. Die Bilder werden dem Nutzer direkt "
-            "im Chat angezeigt - fasse sie in deiner Antwort kurz zusammen, ohne die Bild-URLs "
-            "selbst als Text/Markdown zu wiederholen."
-            if images
-            else f"Keine Bilder für '{query}' gefunden (Suche nicht verfügbar oder keine Treffer)."
-        )
-
-        return {
-            "query": query,
-            "type": "images",
-            "images": images,
-            "summary": summary
-        }
-
-    def _sort_by_freshness(self, results: List[Dict]) -> List[Dict]:
-        """
-        Dated entries first (most recent first), undated entries after in
-        their original relative order - never drops undated results, just
-        deprioritizes them, since "no known date" isn't the same as "not
-        relevant".
-        """
-        def parse_date(item):
-            raw = item.get("published_at")
-            if not raw:
-                return None
-            try:
-                return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            except (ValueError, AttributeError):
-                return None
-
-        dated = [(parse_date(item), item) for item in results]
-        with_date = [d for d in dated if d[0] is not None]
-        without_date = [d[1] for d in dated if d[0] is None]
-        with_date.sort(key=lambda d: d[0], reverse=True)
-        return [d[1] for d in with_date] + without_date
 
     async def _execute_weather(self, params: Dict[str, Any]) -> Dict:
         """Führt Wetter-Abfrage aus."""
@@ -597,58 +477,8 @@ class ToolExecutor:
         return await run_delegated_code_task(params.get("task", ""), user_id, session_id)
 
     async def _execute_current_time(self, params: Dict[str, Any]) -> Dict:
-        """Gibt aktuelle Zeit zurück"""
-        from datetime import datetime
-        import pytz
-        
-        timezone = params.get("timezone", "Europe/Berlin")
-        format_type = params.get("format", "full")
-        
-        try:
-            tz = pytz.timezone(timezone)
-            now = datetime.now(tz)
-            
-            result = {
-                "timestamp": now.isoformat(),
-                "timezone": timezone
-            }
-            
-            if format_type == "date":
-                result["formatted"] = now.strftime("%d.%m.%Y")
-            elif format_type == "time":
-                result["formatted"] = now.strftime("%H:%M:%S")
-            else:
-                result["formatted"] = now.strftime("%A, %d. %B %Y, %H:%M:%S Uhr")
-                result["date"] = now.strftime("%d.%m.%Y")
-                result["time"] = now.strftime("%H:%M:%S")
-                result["weekday"] = now.strftime("%A")
-            
-            return result
-            
-        except pytz.UnknownTimeZoneError:
-            return {
-                "error": f"Unknown timezone: {timezone}",
-                "available_timezones": pytz.common_timezones[:10]
-            }
-    
-    def _format_search_result(self, result: Dict) -> str:
-        """Formatiert Suchergebnis für LLM"""
-        parts = []
-        
-        if result.get("abstract"):
-            parts.append(f"**Zusammenfassung**: {result['abstract']}")
-        
-        if result.get("answer"):
-            parts.append(f"**Antwort**: {result['answer']}")
-        
-        if result.get("definition"):
-            parts.append(f"**Definition**: {result['definition']}")
-        
-        if not parts:
-            parts.append("Keine detaillierten Informationen gefunden.")
-        
-        return "\n\n".join(parts)
-    
+        return read_clock(params)
+
     def _validate_parameters(
         self,
         tool_call: ToolCall,
@@ -691,6 +521,9 @@ class ToolExecutor:
             elif expected_type == "boolean" and not isinstance(param_value, bool):
                 return f"Parameter {param_name} must be a boolean"
             
+            # Resolve known clock aliases only. Other tools retain strict enum checks.
+            if tool_def.name == "get_current_time" and param_name == "format":
+                param_value = canonical_format(param_value)
             # Enum check
             if param_def.enum and param_value not in param_def.enum:
                 return f"Parameter {param_name} must be one of: {param_def.enum}"

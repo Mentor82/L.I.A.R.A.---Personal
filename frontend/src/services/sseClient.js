@@ -14,7 +14,7 @@
  * - Single-flight refresh deduplication to prevent 401 storms
  */
 
-import { refreshAccessToken } from './api.js';
+import { sessionFetch } from './sessionFetch.js';
 
 /**
  * Async generator that reads raw chunks from an SSE response reader
@@ -113,6 +113,17 @@ export async function* parseSSEStream(reader, options = {}) {
   }
 }
 
+function newTurnId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  // Local HTTP installations may only expose getRandomValues.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  return Array.from(bytes, (b, i) =>
+    ([4, 6, 8, 10].includes(i) ? '-' : '') + b.toString(16).padStart(2, '0')
+  ).join('');
+}
+
 /**
  * Executes a streaming chat request with automatic token refresh,
  * chunk-safe SSE parsing, and proper error propagation.
@@ -128,36 +139,15 @@ export async function* parseSSEStream(reader, options = {}) {
 export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
   const { signal, onEvent, onActivity } = options;
 
-  let token = localStorage.getItem('liara_token');
-  let response = await fetch(endpoint, {
+  const response = await sessionFetch(endpoint, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-    },
-    body: JSON.stringify(bodyPayload),
+    headers: { 'Content-Type': 'application/json' },
+    // Build once before sessionFetch so token renewal reuses the turn ID.
+    body: JSON.stringify(endpoint === '/api/chat/stream'
+      ? { ...bodyPayload, turn_id: bodyPayload.turn_id ?? newTurnId() }
+      : bodyPayload),
     signal
   });
-
-  // Handle 401 Unauthorized before stream begins: try single refresh & retry
-  if (response.status === 401 && !endpoint.includes('/auth/')) {
-    console.warn('[SSE] Token expired before stream start, attempting refresh...');
-    const refreshed = await refreshAccessToken();
-    if (refreshed) {
-      token = localStorage.getItem('liara_token');
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify(bodyPayload),
-        signal
-      });
-    } else {
-      throw new Error('Authentication required');
-    }
-  }
 
   if (!response.ok) {
     let errorDetail = `HTTP ${response.status} ${response.statusText}`;
@@ -172,8 +162,13 @@ export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
 
   const reader = response.body.getReader();
 
+  let completed = false;
   for await (const event of parseSSEStream(reader, { signal, onComment: () => onActivity?.() })) {
     onActivity?.();
+
+    // The server can still supply the stored message ID after done. Never
+    // append a replayed answer or signal completion twice for this turn.
+    if (endpoint === '/api/chat/stream' && completed && event.type !== 'persisted') continue;
 
     if (event.type === 'error') {
       const errMsg = typeof event.error === 'string'
@@ -182,8 +177,12 @@ export async function streamChatSSE(endpoint, bodyPayload, options = {}) {
       throw new Error(errMsg);
     }
 
+    if (event.type === 'done') completed = true;
     if (onEvent) {
       await onEvent(event);
     }
+  }
+  if (endpoint === '/api/chat/stream' && !completed && !signal?.aborted) {
+    throw new Error('Der Abschluss der Antwort konnte nicht bestätigt werden.');
   }
 }

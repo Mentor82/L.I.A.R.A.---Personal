@@ -138,7 +138,7 @@ def get_today_events(db: Session = Depends(get_db), current_user: User = Depends
     
     query = db.query(CalendarEvent).filter(
         and_(
-            CalendarEvent.start_time >= today_start,
+            CalendarEvent.end_time > today_start,
             CalendarEvent.start_time < today_end
         )
     )
@@ -164,7 +164,7 @@ def get_week_events(db: Session = Depends(get_db), current_user: User = Depends(
     
     query = db.query(CalendarEvent).filter(
         and_(
-            CalendarEvent.start_time >= today,
+            CalendarEvent.end_time > today,
             CalendarEvent.start_time < week_end
         )
     )
@@ -238,7 +238,7 @@ def get_free_slots(
     date: str = Query(..., description="Date in YYYY-MM-DD format"),
     work_start: str = Query("09:00", description="Work day start time HH:MM"),
     work_end: str = Query("18:00", description="Work day end time HH:MM"),
-    min_duration: int = Query(30, description="Minimum slot duration in minutes"),
+    min_duration: int = Query(30, ge=1, description="Minimum slot duration in minutes"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_user_or_admin)
 ):
@@ -263,11 +263,12 @@ def get_free_slots(
     day_start = datetime.combine(target_date, work_start_time)
     day_end = datetime.combine(target_date, work_end_time)
     
+    if day_start >= day_end:
+        raise HTTPException(status_code=400, detail="work_end must be after work_start")
+
     query = db.query(CalendarEvent).filter(
-        and_(
-            CalendarEvent.start_time >= day_start,
-            CalendarEvent.end_time <= day_end
-        )
+        CalendarEvent.start_time < day_end,
+        CalendarEvent.end_time > day_start,
     )
     
     if current_user.role != UserRole.ADMIN:
@@ -350,6 +351,8 @@ def update_event(event_id: int, event_update: CalendarEventUpdate, db: Session =
     # previously passed with no validation at all).
     new_start = update_data.get("start_time", db_event.start_time)
     new_end = update_data.get("end_time", db_event.end_time)
+    if new_start is None or new_end is None or ("title" in update_data and update_data["title"] is None):
+        raise HTTPException(status_code=400, detail="title, start_time and end_time cannot be null")
     if ("start_time" in update_data or "end_time" in update_data) and new_end <= new_start:
         raise HTTPException(status_code=400, detail="end_time must be after start_time")
 

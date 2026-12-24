@@ -7,6 +7,7 @@ email-validator>=2.0.0,<3.0.0
 sqlalchemy>=2.0.23,<3.0.0
 alembic>=1.13.0,<2.0.0
 apscheduler>=3.10.4,<4.0.0
+pytz>=2024.1
 python-multipart>=0.0.6,<1.0.0
 requests>=2.31.0,<3.0.0
 passlib>=1.7.4,<2.0.0
@@ -37,6 +38,6 @@ matplotlib>=3.9.2,<4.0.0
 # linep: not on PyPI. Cluster trunk mode (LINEP_TRUNK_HOST, SL1) needs the pure-Python
 # linep.v0_2 of the L.I.A.R.A. cluster package linep-0.2.8_beta (VM107 /root/*.lpkg):
 # extract usr/lib/python3.14/site-packages/linep into the venv's site-packages.
-# The SL1 key (key_id/key lines) lives in ~/.config/liara/linep-sl1.key, mode 0600;
+# SL1 accepts key_id/key lines or a single client-key generate --json export (mode 0600).
 # set LINEP_SL1_KEY_FILE to it. Installed on liara 2026-10-02.
 # linep==0.2.0

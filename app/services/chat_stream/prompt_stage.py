@@ -16,12 +16,14 @@ from services.location_service import get_location_service
 from services.web_search_service import get_web_search_service
 from services.web_safety import get_risk_analyzer
 from services.tool_executor import get_tool_executor
+from services.clock_request import temporal_prompt
 from services.prompt_builder import (
-    build_temporal_context,
     build_personality_and_instructions_block,
     build_diagram_instructions,
     build_safety_dimensioning_instructions,
     build_no_fabrication_instructions,
+    build_multipart_instructions,
+    build_request_scope_instructions,
     build_memory_contract_instructions,
     build_task_list_instructions,
     build_factcheck_instructions,
@@ -205,14 +207,40 @@ def _build_agent_step_label(tool_name: str, arguments: Dict) -> str:
     return tool_name
 
 
-def load_canonical_history(db: Session, session_id: int, limit: int = HISTORY_TURNS_LIMIT) -> List[Dict]:
+def matches_latest_reply(db: Session, session_id: int, user_id: int, reply_to_id, partial_reply, reply_prompt_id=None):
+    """Check under the generation lock, before inserting a follow-up turn."""
+    rows = db.execute(text("""
+        SELECT m.id, m.role, m.content, m.model FROM chat_messages m
+        JOIN chat_sessions s ON s.id = m.session_id
+        WHERE m.session_id = :session_id AND s.user_id = :user_id
+        ORDER BY m.timestamp DESC, m.id DESC LIMIT 2
+    """), {"session_id": session_id, "user_id": user_id}).all()
+    if not rows or rows[0].role != "assistant":
+        return None
+    reply = rows[0]
+    if reply_to_id is not None:
+        return reply if reply.id == reply_to_id else None
+    # More tokens can reach the DB than the browser before disconnect.
+    if (len(rows) != 2 or rows[1].role != "user" or rows[1].id != reply_prompt_id
+            or not partial_reply or not partial_reply.strip()):
+        return None
+    stored = (reply.content or "").strip()
+    if stored == partial_reply.strip() or (
+        (reply.model or "").endswith(" (interrupted)") and stored.startswith(partial_reply.strip())
+    ):
+        return reply
+    return None
+
+
+def load_canonical_history(db: Session, session_id: int, *, user_id: int, limit: int = HISTORY_TURNS_LIMIT) -> List[Dict]:
     """Loads previous conversation turns ordered chronologically."""
     history_rows = db.execute(text("""
-        SELECT role, content FROM chat_messages
-        WHERE session_id = :session_id
-        ORDER BY timestamp DESC, id DESC
+        SELECT m.role, m.content FROM chat_messages m
+        JOIN chat_sessions s ON s.id = m.session_id
+        WHERE m.session_id = :session_id AND s.user_id = :user_id
+        ORDER BY m.timestamp DESC, m.id DESC
         LIMIT :limit
-    """), {'session_id': session_id, 'limit': limit}).all()
+    """), {'session_id': session_id, 'user_id': user_id, 'limit': limit}).all()
     return [{'role': row.role, 'content': row.content} for row in reversed(history_rows)]
 
 
@@ -229,7 +257,9 @@ def assemble_streaming_system_prompt(
     web_search_data: Optional[Dict],
     user_id: Optional[int],
     session_id: Optional[int],
-    vision_context: Optional[str] = None
+    vision_context: Optional[str] = None,
+    clock_message: str = "",
+    memory_enabled: Optional[bool] = None,
 ) -> str:
     """Combines all instruction blocks into the complete system prompt."""
     prompt = f"""Du bist Liara, eine warmherzige Digitalbegleiterin.
@@ -240,9 +270,7 @@ Deine Art zu kommunizieren:
 - Leicht verspielt
 - Ruhig und stabilisierend
 
-Aktuelle Zeit: {build_temporal_context()}
-
-Aktueller Mood-Modifier: {mood_modifier}
+{temporal_prompt(clock_message, supports_tools)}
 
 {build_personality_and_instructions_block(username, personality, custom_instructions)}
 
@@ -273,7 +301,9 @@ Formatiere deine Antworten automatisch je nach Inhalt:
 6. KEINE ERFINDUNG VON BEFEHLEN ODER DATEIEN:
 {build_no_fabrication_instructions()}
 
-7. AUFGABEN-CHECKLISTEN BEI MEHRSCHRITTIGEN VORHABEN:
+7. MEHRTEILIGE AUFGABEN:
+{build_multipart_instructions()}
+
 {build_task_list_instructions()}
 
 8. FAKTENCHECK BEI ANTWORTEN MIT QUELLENBEZUG:
@@ -286,7 +316,7 @@ Formatiere deine Antworten automatisch je nach Inhalt:
 {build_workspace_artifact_instructions()}
 
 11. GEDÄCHTNIS & 4D-MEMORY PLATTFORMVERTRAG:
-{build_memory_contract_instructions()}
+{build_memory_contract_instructions() if memory_enabled is not False else "Automatisches Langzeitgedächtnis deaktiviert."}
 
 12. SPEZIALISIERTE AGENTEN:
 {build_agent_roster_instructions()}
@@ -343,4 +373,5 @@ Formatiere deine Antworten automatisch je nach Inhalt:
             f"{vision_context}"
         )
 
-    return prompt
+    # Keep the current turn's guidance together after the generic tool catalog.
+    return f"{prompt}\n\n{build_request_scope_instructions(memory_enabled)}\n\nFür diese Antwort gilt: {mood_modifier}"

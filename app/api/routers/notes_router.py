@@ -9,6 +9,7 @@ from sqlalchemy import or_, and_
 
 from core.database import get_db
 from core.dependencies import get_current_user, require_user_or_admin
+from api.models.note_filters import has_note_tag
 from api.models.base_models import Note, User, UserRole
 from api.schemas.note_schemas import NoteCreate, NoteUpdate, NoteResponse, NoteList, NoteSearchResult
 from services.memory_integration import store_in_4d_memory
@@ -90,7 +91,7 @@ def get_notes(
         query = query.filter(Note.category == category)
     
     if tag:
-        query = query.filter(Note.tags.contains([tag]))
+        query = query.filter(has_note_tag(db, tag))
     
     if pinned_only:
         query = query.filter(Note.is_pinned == True)
@@ -109,7 +110,7 @@ def get_notes(
     # Sort: pinned first, then by update time
     notes = query.order_by(
         Note.is_pinned.desc(), 
-        Note.updated_at.desc()
+        Note.updated_at.desc(), Note.id.desc()
     ).offset(offset).limit(limit).all()
     
     return {

@@ -10,9 +10,26 @@ import asyncio
 from typing import List, Dict, Optional
 
 from services.prompt_builder import _format_tool_result_for_llm, _get_tool_aware_system_prompt
-from services.tool_parser import get_tool_parser
 from services.workspace_artifact_splitter import parse_workspace_artifact
 from services.workspace_artifacts import save_artifact
+
+
+_CHECKLIST_VISIBLE = (
+    "Die Checkliste ist bereits im Chat sichtbar. Wiederhole sie weder als Text oder Tabelle "
+    "noch als unveränderten Tool-Aufruf. Antworte in zwei bis vier kurzen Sätzen mit dem "
+    "wichtigsten nächsten Schritt und bei Bedarf einer gezielten Rückfrage. "
+    "Nur bei ausdrücklich gewünschter Ausarbeitung gehe weiter ins Detail."
+)
+
+
+def note_visible_checklist(messages: List[Dict]) -> None:
+    """Guide the next generation once, preserving tool results and message roles."""
+    for index, message in enumerate(messages):
+        if message.get("role") == "system":
+            content = message.get("content") or ""
+            if not content.endswith(_CHECKLIST_VISIBLE):
+                messages[index] = {**message, "content": content + "\n\n" + _CHECKLIST_VISIBLE}
+            return
 
 
 def _resolve_symbol(name: str, fallback):
@@ -45,13 +62,6 @@ def _flatten_messages_for_linep(messages: List[Dict], include_tools: bool) -> st
             parts.append(f"User: {content}")
     parts.append("Assistant:")
     return "\n\n".join(parts)
-
-
-def _append_linep_tool_call(turn_tool_calls: List[Dict], raw_block: str) -> None:
-    """Parses a completed <tool_call> block from LiNeP."""
-    parsed = get_tool_parser().extract_tool_call(f"<tool_call>{raw_block}</tool_call>")
-    if parsed:
-        turn_tool_calls.append({"function": {"name": parsed.tool_name, "arguments": parsed.parameters}})
 
 
 async def _handle_workspace_artifact_blocks(raw_blocks: List[str], user_id: Optional[int], session_id: Optional[int]):
@@ -102,3 +112,81 @@ def calculate_usage_stats(
         "out": tokens_out,
         "total": tokens_total
     }
+
+
+def web_search_events(web_search_intent, web_search_type, web_search_data, web_search_risk_score):
+    """Emit the search intent followed by sources or non-web results."""
+    if web_search_intent:
+        yield f"data: {json.dumps({'type': 'web_search', 'intent': web_search_intent, 'search_type': web_search_type})}\n\n"
+        if web_search_type == 'web' and web_search_data:
+            web_source_items = [
+                {
+                    "id": f"source-{i}",
+                    "title": s.get("title", ""),
+                    "url": s.get("url", ""),
+                    "domain": s.get("domain", ""),
+                    "published_at": s.get("published_at"),
+                    "dated": s.get("dated", False)
+                }
+                for i, s in enumerate(web_search_data.get("sources", []))
+            ]
+            yield f"data: {json.dumps({'type': 'web_sources', 'items': web_source_items})}\n\n"
+        elif web_search_data:
+            yield f"data: {json.dumps({'type': 'web_results', 'results': web_search_data, 'search_type': web_search_type, 'risk_score': web_search_risk_score or 0})}\n\n"
+
+
+OUTPUT_LIMIT_MESSAGE = (
+    "Die Antwort wurde am Ausgabelimit abgeschnitten. Bitte prüfe bereits ausgeführte Aktionen "
+    "und schreibe zur Fortsetzung ohne weitere Aktionen „Setze deine Antwort fort“."
+)
+
+
+def _answer_error(reason):
+    messages = {
+        "invalid_tool_call": "Werkzeugaufruf nicht zulässig, ungültig oder bereits verarbeitet.",
+        "duplicate_turn": "Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu.",
+        "persistence": "Die Antwort konnte nicht gespeichert werden.",
+        "empty_response": "Keine abschließende Antwort erhalten. Bereits ausgeführte Aktionen bitte prüfen.",
+        "length": OUTPUT_LIMIT_MESSAGE,
+        "missing_terminal": "Der Abschluss der Antwort konnte nicht bestätigt werden.",
+        "provider_error": "Der Modelldienst hat einen Fehler gemeldet.",
+    }
+    error = {"error_type": reason, "message": messages[reason]}
+    return "data: " + json.dumps({"type": "error", "error": error}) + "\n\n"
+
+
+def tool_result_events(tool_name, tool_result, session_id):
+    inner_result = tool_result.get("result") or {}
+    if tool_result.get("success") and inner_result.get("type") == "web":
+        web_source_items = [
+            {
+                "id": f"source-{i}",
+                "title": s.get("title", ""),
+                "url": s.get("url", ""),
+                "domain": s.get("domain", ""),
+                "published_at": s.get("published_at"),
+                "dated": s.get("dated", False)
+            }
+            for i, s in enumerate(inner_result.get("sources", []))
+        ]
+        yield f"data: {json.dumps({'type': 'web_sources', 'items': web_source_items})}\n\n"
+
+    if tool_result.get("success") and inner_result.get("type") == "images":
+        image_result_items = [
+            {
+                "id": f"image-{i}",
+                "url": img.get("img_src", ""),
+                "thumbnail": img.get("thumbnail_src") or img.get("img_src", ""),
+                "title": img.get("title", ""),
+                "sourceUrl": img.get("source_url", ""),
+                "domain": img.get("domain", "")
+            }
+            for i, img in enumerate(inner_result.get("images", []))
+        ]
+        yield f"data: {json.dumps({'type': 'image_results', 'items': image_result_items})}\n\n"
+
+    if tool_name == "workspace_propose_change" and tool_result.get("success") and inner_result.get("proposed"):
+        yield f"data: {json.dumps({'type': 'workspace_proposal', 'proposal_id': inner_result.get('proposal_id'), 'filename': inner_result.get('filename'), 'action': inner_result.get('action'), 'session_id': session_id})}\n\n"
+
+    if tool_name == "workspace_propose_dependency_change" and tool_result.get("success") and inner_result.get("proposed"):
+        yield f"data: {json.dumps({'type': 'workspace_proposal', 'proposal_id': inner_result.get('proposal_id'), 'filename': inner_result.get('package'), 'action': inner_result.get('action'), 'session_id': session_id})}\n\n"

@@ -1,3 +1,5 @@
+import { HistoryFilter, SessionButtons } from '../chat/ChatControls';
+import { modelDisplayName } from '../../utils/chatTasks';
 import React, { useState, useEffect, useRef } from 'react';
 import MarkdownMessage from '../MarkdownMessage';
 import {
@@ -55,7 +57,7 @@ export function MobileBubbleFooter({ model, mood, tokens, content, thinking }) {
   return (
     <div className="mobile-bubble-footer">
       <div className="mobile-bubble-footer-left">
-        {model && <span className="mobile-bubble-model">🤖 {model.split(':')[0]}</span>}
+        {model && <span className="mobile-bubble-model">🤖 {modelDisplayName(model)}</span>}
         {mood && <span className="mobile-bubble-mood"> · 🌙 {mood}</span>}
       </div>
       {tok && (
@@ -84,9 +86,7 @@ export function MobileDrawer({
   isOpen,
   onClose,
   onNewChat,
-  searchQuery,
-  onSearchChange,
-  sessions,
+  history,
   activeSessionId,
   onSelectSession,
   onDeleteSession,
@@ -107,20 +107,12 @@ export function MobileDrawer({
           </button>
         </div>
 
-        <div className="mobile-drawer-search">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder={t('mobile.searchChats')}
-          />
-        </div>
-
+        <HistoryFilter history={history} />
         <div className="mobile-drawer-list">
-          {sessions.length === 0 ? (
+          {history.visible.length === 0 ? (
             <div className="mobile-drawer-empty">{t('mobile.noChatsFound')}</div>
           ) : (
-            sessions.map((session) => (
+            history.visible.map((session) => (
               <div
                 key={session.id}
                 className={`mobile-session-item ${session.id === activeSessionId ? 'active' : ''}`}
@@ -135,6 +127,7 @@ export function MobileDrawer({
                 >
                   🗑️
                 </button>
+                <SessionButtons history={history} id={session.id} />
               </div>
             ))
           )}
@@ -168,7 +161,7 @@ export function MobileTopBar({
 
       <div className="mobile-model-pill-wrapper">
         <button className="mobile-model-pill" onClick={() => setModelPickerOpen((v) => !v)}>
-          <span>{selectedModel.split(':')[0]}</span>
+          <span>{modelDisplayName(selectedModel)}</span>
           <span className="mobile-pill-arrow">▾</span>
         </button>
 

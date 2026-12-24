@@ -2,6 +2,7 @@
 Specialized Productivity & Organization Agent für L.I.A.R.A.
 Spezialist für Aufgabenmanagement, Terminplanung, Notizen und 4D Memory Abruf.
 """
+import asyncio
 from typing import Optional, Dict, Any, List
 from services.agents.base_agent import BaseAgent
 from services.productivity_tools import execute_productivity_tool
@@ -199,13 +200,13 @@ class ProductivityAgent(BaseAgent):
         return execute_productivity_tool("create_note", self.user_id, {"title": title, "content": content, "category": category, "tags": tags})
 
     async def _tool_list_notes(self, **kwargs) -> Dict[str, Any]:
-        return execute_productivity_tool("list_notes", self.user_id, kwargs)
+        return await asyncio.to_thread(execute_productivity_tool, "list_notes", self.user_id, kwargs)
 
     async def _tool_create_task(self, title: str, description: Optional[str] = None, priority: str = "medium", due_date: Optional[str] = None, tags: Optional[List[str]] = None, **kwargs) -> Dict[str, Any]:
         return execute_productivity_tool("create_task", self.user_id, {"title": title, "description": description, "priority": priority, "due_date": due_date, "tags": tags})
 
     async def _tool_list_tasks(self, **kwargs) -> Dict[str, Any]:
-        return execute_productivity_tool("list_tasks", self.user_id, kwargs)
+        return await asyncio.to_thread(execute_productivity_tool, "list_tasks", self.user_id, kwargs)
 
     async def _tool_update_task_status(self, task_id: int, completed: bool, **kwargs) -> Dict[str, Any]:
         return execute_productivity_tool("update_task_status", self.user_id, {"task_id": task_id, "completed": completed})
@@ -214,7 +215,7 @@ class ProductivityAgent(BaseAgent):
         return execute_productivity_tool("create_calendar_event", self.user_id, {"title": title, "start_time": start_time, "end_time": end_time, "description": description, "location": location, "event_type": event_type, "all_day": all_day})
 
     async def _tool_list_calendar_events(self, **kwargs) -> Dict[str, Any]:
-        return execute_productivity_tool("list_calendar_events", self.user_id, kwargs)
+        return await asyncio.to_thread(execute_productivity_tool, "list_calendar_events", self.user_id, kwargs)
 
     async def _tool_search_memory(self, query: str, limit: int = 5, **kwargs) -> Dict[str, Any]:
         return execute_productivity_tool("search_memory", self.user_id, {"query": query, "limit": limit})

@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from core.database import get_db
 from core.dependencies import require_admin
 from api.models.base_models import SystemConfig, User
+from services.config_service import assigns_guest_role
 
 router = APIRouter(prefix="/admin/config", tags=["admin"])
 
@@ -143,8 +144,13 @@ async def update_system_config(
     Update system configuration.
     Admin-only endpoint.
     """
+    if assigns_guest_role(update.system_prompt):
+        raise HTTPException(
+            status_code=422,
+            detail="Der Systemprompt gilt für angemeldete Nutzer. Entferne die Gastanweisung oder leere das Feld.",
+        )
+
     config = get_or_create_config(db)
-    
     # Update nur gesetzte Felder
     update_data = update.model_dump(exclude_unset=True)
     for field, value in update_data.items():

@@ -38,7 +38,7 @@ path).
 Cluster trunk mode (Personal#29 B1): with LINEP_TRUNK_HOST set, every call
 goes to linepd on the cluster instead of the local linep-server - lease on the
 control port, SL1-signed SESSION_BIND, signed frames (see services/linep_trunk.py).
-Model ids may then be concrete models or "task:<name>"; linepd picks runtime
+Personal's trunk accepts only approved chat tasks. linepd picks runtime
 and node. There is no fallback to the local linep-server from inside this
 class: if the trunk is down, health() is false and chat_streaming falls back
 to Ollama-HTTP, as before.
@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import logging
 import socket
 import time
@@ -54,6 +55,7 @@ from functools import lru_cache
 from typing import AsyncIterator, Optional
 
 from core.config import settings
+from services.cluster_info import CHAT_TASKS
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +64,36 @@ _request_ids = itertools.count(1)
 
 class LinepUnavailableError(Exception):
     """Raised when the LiNeP transport fails or the runtime reports a failure mid-stream."""
+
+
+class LinepEmptyResponseError(LinepUnavailableError):
+    """Completed normally but supplied neither text nor tool calls."""
+
+
+class LinepOutputLimitError(LinepUnavailableError):
+    """The provider stopped generation at its output limit."""
+
+
+def _check_completion(event, budget: int) -> None:
+    # v0.2 COMPLETED carries optional provider metadata in the JSON payload.
+    # Older transports send an empty payload or expose finish_reason directly.
+    payload = getattr(event, "payload", None)
+    try:
+        meta = json.loads(payload) if payload else {}
+    except (ValueError, TypeError) as exc:
+        raise LinepUnavailableError("Invalid LiNeP completion metadata") from exc
+    if not isinstance(meta, dict):
+        raise LinepUnavailableError("Invalid LiNeP completion metadata")
+    for key in ("done_reason", "finish_reason"):
+        for reason in (meta.get(key), getattr(event, key, None)):
+            if reason in ("length", "max_tokens"):
+                counts = [n if type(n) is int else None for n in
+                          (meta.get("eval_count"), meta.get("prompt_eval_count"))]
+                logger.warning("LiNeP reason=%s eval_count=%s prompt_eval_count=%s max_tokens=%s",
+                               reason, *counts, budget)
+                raise LinepOutputLimitError("LiNeP output limit reached")
+            if reason in ("cancelled", "canceled", "failed", "error"):
+                raise LinepUnavailableError("LiNeP generation interrupted")
 
 
 def _import_linep():
@@ -99,7 +131,8 @@ class LinepChatProvider:
         # control_port + key_file set = cluster trunk mode (lease + SL1)
         self._control_port = control_port
         self._key_file = key_file
-        self._health_checked_at = 0.0
+        self._health_checked_at = float("-inf")
+        self._health_task: asyncio.Task[bool] | None = None
         self._health_ok = False
         # None = not yet queried this process; False = queried and failed
         # (package missing, connection refused, or an old server that
@@ -112,6 +145,10 @@ class LinepChatProvider:
     @property
     def trunk_mode(self) -> bool:
         return bool(self._control_port and self._key_file)
+
+    def _check_chat_model(self, model: str) -> None:
+        if self.trunk_mode and model not in CHAT_TASKS:
+            raise LinepUnavailableError("Model not allowed for Personal cluster chat")
 
     def _connect_sync(self, timeout: float):
         """Connected client, bound to a lease + SL1 session in trunk mode.
@@ -153,15 +190,26 @@ class LinepChatProvider:
             # trunk health is a real bind + CAPABILITIES, cached briefly.
             if time.monotonic() - self._health_checked_at < 15.0:
                 return self._health_ok
-            try:
-                caps = await asyncio.to_thread(self._query_capabilities_sync)
-                ok = caps is not None
-            except Exception as error:
-                logger.warning("LiNeP trunk health check failed: %s", error)
-                ok = False
-            self._health_ok, self._health_checked_at = ok, time.monotonic()
-            return ok
+            # Share one lease per event loop even if the initiating chat disconnects.
+            loop = asyncio.get_running_loop()
+            task = self._health_task
+            if task is None or task.get_loop() is not loop:
+                task = self._health_task = loop.create_task(self._refresh_trunk_health())
+            return await asyncio.shield(task)
         return await asyncio.to_thread(self._probe_reachable)
+
+    async def _refresh_trunk_health(self) -> bool:
+        try:
+            caps = await asyncio.to_thread(self._query_capabilities_sync)
+            ok = caps is not None
+        except Exception as error:
+            logger.warning("LiNeP trunk health check failed: %s", error)
+            ok = False
+        finally:
+            if self._health_task is asyncio.current_task():
+                self._health_task = None
+        self._health_ok, self._health_checked_at = ok, time.monotonic()
+        return ok
 
     def _probe_reachable(self) -> bool:
         try:
@@ -221,8 +269,48 @@ class LinepChatProvider:
         fallback. Must not be called from inside the event loop's thread
         without to_thread - same as the requests call it replaces.
         """
-        import json
+        message = self.chat_message_sync(model, messages, max_tokens, temperature)
+        text = message["content"].strip()
+        if not text:
+            raise LinepEmptyResponseError("LiNeP runtime returned an empty response")
+        return text
 
+    @staticmethod
+    def _chat_payload(messages: list[dict], tools: Optional[list[dict]] = None) -> str:
+        """Keep roles, tool results and tool schemas intact; model belongs in the envelope."""
+        payload = {"messages": messages}
+        if tools is not None:
+            payload["tools"] = tools
+        return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+
+    @staticmethod
+    def _parse_tool_call(payload: str) -> dict:
+        try:
+            call = json.loads(payload)
+            function = call["function"]
+            if not isinstance(function["name"], str) or not function["name"]:
+                raise ValueError("missing function name")
+            if not isinstance(function.get("arguments", {}), dict):
+                raise ValueError("function arguments must be an object")
+            return call
+        except (ValueError, TypeError, KeyError) as error:
+            raise LinepUnavailableError("Invalid LiNeP tool-call payload") from error
+
+    def chat_message_sync(
+        self,
+        model: str,
+        messages: list[dict],
+        max_tokens: int = 2000,
+        temperature: Optional[float] = None,
+        tools: Optional[list[dict]] = None,
+    ) -> dict:
+        """Return an assistant message with content, thinking and ordered tool_calls.
+
+        Tool-only replies are valid. Transport/runtime failures and missing completion
+        raise rather than returning a partial answer. Use asyncio.to_thread in async callers.
+        """
+
+        self._check_chat_model(model)
         _client_cls, EventType, RuntimeProfile, RequestEnvelope, StreamIdentity = _import_linep()
         request = RequestEnvelope(
             stream=StreamIdentity(
@@ -230,19 +318,30 @@ class LinepChatProvider:
             ),
             profile=RuntimeProfile.CHAT,
             model_id=model,
-            payload=json.dumps({"messages": messages}),
+            payload=self._chat_payload(messages, tools),
             max_tokens=max_tokens,
         )
         if temperature is not None:
             request.temperature = float(temperature)
         parts: list[str] = []
+        thinking: list[str] = []
+        tool_calls: list[dict] = []
+        completed = False
         try:
             client = self._connect_sync(self._timeout)
             try:
                 for event in client.execute_stream(request):
                     if event.event_type == EventType.CONTENT_DELTA and event.payload:
                         parts.append(event.payload)
-                    elif event.event_type == EventType.FAILED:
+                    elif event.event_type == EventType.REASONING_DELTA and event.payload:
+                        thinking.append(event.payload)
+                    elif event.event_type == EventType.TOOL_CALL:
+                        tool_calls.append(self._parse_tool_call(event.payload))
+                    elif event.event_type == EventType.COMPLETED:
+                        _check_completion(event, max_tokens)
+                        completed = True
+                        break
+                    elif event.event_type in (EventType.FAILED, EventType.CANCELLED, EventType.ERROR):
                         message = (
                             event.error.message
                             if event.error and event.error.message
@@ -255,10 +354,24 @@ class LinepChatProvider:
             raise
         except Exception as error:
             raise LinepUnavailableError(f"LiNeP transport failed: {error}") from error
-        text = "".join(parts).strip()
-        if not text:
-            raise LinepUnavailableError("LiNeP runtime returned an empty response")
-        return text
+        if not completed:
+            raise LinepUnavailableError("LiNeP stream ended without completion")
+        if not parts and not tool_calls:
+            raise LinepEmptyResponseError("LiNeP runtime returned an empty response")
+        return {
+            "role": "assistant", "content": "".join(parts),
+            "thinking": "".join(thinking), "tool_calls": tool_calls,
+        }
+
+    async def chat_stream(
+        self, model: str, messages: list[dict], max_tokens: int = 2000,
+        temperature: Optional[float] = None, tools: Optional[list[dict]] = None,
+    ) -> AsyncIterator[tuple[str, str]]:
+        """Structured CHAT stream using the existing content/thinking/tool_call events."""
+        async for event in self.generate_stream(
+            self._chat_payload(messages, tools), model, max_tokens, temperature
+        ):
+            yield event
 
     async def generate_stream(
         self,
@@ -267,7 +380,7 @@ class LinepChatProvider:
         num_predict: int = 2000,
         temperature: Optional[float] = None,
     ) -> AsyncIterator[tuple[str, str]]:
-        """Streams (kind, payload) tuples from a LiNeP-routed GENERATE call,
+        """Streams (kind, payload) tuples from a LiNeP-routed CHAT call,
         kind being "content", "thinking", or "tool_call" (see module
         docstring for the native REASONING_DELTA/TOOL_CALL event mapping).
 
@@ -275,6 +388,7 @@ class LinepChatProvider:
         back to this coroutine via an asyncio.Queue fed through
         call_soon_threadsafe, same bridge pattern as the mw-dresden original.
         """
+        self._check_chat_model(model)
         _client_cls, EventType, RuntimeProfile, RequestEnvelope, StreamIdentity = _import_linep()
 
         request = RequestEnvelope(
@@ -295,6 +409,7 @@ class LinepChatProvider:
 
         def _worker():
             try:
+                completed = False
                 client = self._connect_sync(timeout)
                 try:
                     for event in client.execute_stream(request):
@@ -302,20 +417,24 @@ class LinepChatProvider:
                             loop.call_soon_threadsafe(queue.put_nowait, (("content", event.payload), None))
                         elif event.event_type == EventType.REASONING_DELTA and event.payload:
                             loop.call_soon_threadsafe(queue.put_nowait, (("thinking", event.payload), None))
-                        elif event.event_type == EventType.TOOL_CALL and event.payload:
+                        elif event.event_type == EventType.TOOL_CALL:
+                            self._parse_tool_call(event.payload)
                             loop.call_soon_threadsafe(queue.put_nowait, (("tool_call", event.payload), None))
-                        elif event.event_type == EventType.FAILED:
+                        elif event.event_type == EventType.COMPLETED:
+                            _check_completion(event, num_predict)
+                            completed = True
+                            break
+                        elif event.event_type in (EventType.FAILED, EventType.CANCELLED, EventType.ERROR):
                             message = (
                                 event.error.message
                                 if event.error and event.error.message
                                 else "LiNeP runtime reported a failure"
                             )
-                            loop.call_soon_threadsafe(
-                                queue.put_nowait, (None, LinepUnavailableError(message))
-                            )
-                            return
+                            raise LinepUnavailableError(message)
                 finally:
                     client.close()
+                if not completed:
+                    raise LinepUnavailableError("LiNeP stream ended without completion")
                 loop.call_soon_threadsafe(queue.put_nowait, (None, None))
             except Exception as error:
                 err = (

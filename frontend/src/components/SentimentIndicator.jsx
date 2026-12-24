@@ -91,7 +91,7 @@ export const SentimentBadge = ({ sentiment }) => {
     >
       <span className="badge-emoji">{formatted.emoji}</span>
       <span className="badge-text" style={{ color: formatted.color }}>
-        {formatted.categoryText}
+        Entwurf · {formatted.categoryText}
       </span>
     </div>
   );

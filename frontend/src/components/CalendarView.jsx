@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { calendarAPI, moodAPI } from '../services/api';
+import { calendarRange, eventsForDay, getWeekStart, toLocalDateTimeInput } from '../utils/calendarDays.js';
 import './CalendarView.css';
 
 function CalendarView() {
@@ -23,9 +24,38 @@ function CalendarView() {
   const [errorMessage, setErrorMessage] = useState('');
   const [eventToDelete, setEventToDelete] = useState(null);
 
+  const [revision, setRevision] = useState(0);
+
   useEffect(() => {
-    fetchEvents();
-    fetchMood();
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    async function loadEvents() {
+      setLoading(true);
+      try {
+        const filters = { ...calendarRange(currentDate, view), limit: 500 };
+        const data = await calendarAPI.getAll(filters, { signal });
+        if (!signal.aborted) setEvents(data.events || []);
+      } catch (error) {
+        if (!signal.aborted) {
+          console.error('Failed to fetch events:', error);
+          setErrorMessage('Termine konnten nicht geladen werden.');
+        }
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    }
+
+    loadEvents();
+    return () => controller.abort();
+  }, [currentDate, view, revision]);
+
+  useEffect(() => {
+    let active = true;
+    moodAPI.getStatus()
+      .then(data => { if (active) setMood(data); })
+      .catch(error => console.error('Failed to fetch mood:', error));
+    return () => { active = false; };
   }, [currentDate, view]);
 
   useEffect(() => {
@@ -53,69 +83,6 @@ function CalendarView() {
     return () => window.removeEventListener('keydown', handleEscape);
   }, [selectedDate, showCreateForm]);
 
-  const fetchMood = async () => {
-    try {
-      const data = await moodAPI.getStatus();
-      setMood(data);
-    } catch (error) {
-      console.error('Failed to fetch mood:', error);
-    }
-  };
-
-  // Date range actually visible for the current view, so fetchEvents can
-  // scope its query instead of relying on the backend's default
-  // limit=100 (ordered earliest-first) - previously the fetch never
-  // passed any date filter at all, so once a user passed ~100 total
-  // events (across all history), events in later months would silently
-  // stop appearing because they fell outside that fixed 100-event window.
-  const getVisibleRange = () => {
-    if (view === 'day') {
-      const start = new Date(currentDate);
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(currentDate);
-      end.setHours(23, 59, 59, 999);
-      return { start, end };
-    }
-
-    if (view === 'week') {
-      const start = getWeekStart(currentDate);
-      const end = new Date(start);
-      end.setDate(start.getDate() + 6);
-      end.setHours(23, 59, 59, 999);
-      return { start, end };
-    }
-
-    // Month view: matches generateCalendarDays()'s 42-cell (6-week) grid
-    // exactly, so days from the adjacent month shown in the grid are
-    // covered too.
-    const year = currentDate.getFullYear();
-    const month = currentDate.getMonth();
-    const firstDay = new Date(year, month, 1);
-    const firstDayOfWeek = firstDay.getDay() === 0 ? 6 : firstDay.getDay() - 1;
-    const start = new Date(year, month, 1 - firstDayOfWeek);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(start);
-    end.setDate(start.getDate() + 41);
-    end.setHours(23, 59, 59, 999);
-    return { start, end };
-  };
-
-  const fetchEvents = async () => {
-    setLoading(true);
-    try {
-      const { start, end } = getVisibleRange();
-      const data = await calendarAPI.getAll({
-        start_date: toLocalDateTimeInput(start),
-        end_date: toLocalDateTimeInput(end),
-        limit: 500,
-      });
-      setEvents(data.events || []);
-    } catch (error) {
-      console.error('Failed to fetch events:', error);
-    }
-    setLoading(false);
-  };
-
   const handleCreate = async (e) => {
     e.preventDefault();
     if (!newEvent.title.trim() || !newEvent.start_time || !newEvent.end_time) return;
@@ -139,7 +106,7 @@ function CalendarView() {
       });
       setShowCreateForm(false);
       setEditingEvent(null);
-      fetchEvents();
+      setRevision(value => value + 1);
     } catch (error) {
       console.error('Failed to save event:', error);
       setErrorMessage('Fehler beim Speichern: ' + error.message);
@@ -155,7 +122,8 @@ function CalendarView() {
     const eventId = eventToDelete.id;
     try {
       await calendarAPI.delete(eventId);
-      setEvents(events.filter(e => e.id !== eventId));
+      setEvents(previous => previous.filter(event => event.id !== eventId));
+      setRevision(value => value + 1);
       setSelectedDate(null);
       setShowCreateForm(false);
       setEditingEvent(null);
@@ -165,16 +133,6 @@ function CalendarView() {
     } finally {
       setEventToDelete(null);
     }
-  };
-
-  // Format a Date as "YYYY-MM-DDTHH:MM" using its LOCAL fields, for
-  // datetime-local inputs. toISOString() converts to UTC first, which
-  // shifts the displayed time by the timezone offset (e.g. 19:00 CEST
-  // showed as 17:00) every time an event was edited or a new one created
-  // by clicking a time slot.
-  const toLocalDateTimeInput = (date) => {
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
   };
 
   const handleEditEvent = (event) => {
@@ -271,16 +229,6 @@ function CalendarView() {
     return days;
   };
 
-  // Get week start (Monday)
-  const getWeekStart = (date) => {
-    const day = date.getDay();
-    const diff = day === 0 ? -6 : 1 - day; // Monday as start
-    const weekStart = new Date(date);
-    weekStart.setDate(date.getDate() + diff);
-    weekStart.setHours(0, 0, 0, 0);
-    return weekStart;
-  };
-
   // Get week number
   const getWeekNumber = (date) => {
     const d = new Date(date);
@@ -291,33 +239,7 @@ function CalendarView() {
     return weekNo;
   };
 
-  // Get all events for a day (sorted by time)
-  const getDayEvents = (date) => {
-    const dayEvents = events.filter(event => {
-      const eventDate = new Date(event.start_time);
-      return eventDate.toDateString() === date.toDateString();
-    });
-    
-    return dayEvents.sort((a, b) => {
-      return new Date(a.start_time) - new Date(b.start_time);
-    });
-  };
-
-  // Calculate event position in timeline (60px per hour for 30-min slots)
-  const getEventPosition = (event) => {
-    const start = new Date(event.start_time);
-    const end = new Date(event.end_time);
-    
-    const startMinutes = start.getHours() * 60 + start.getMinutes();
-    const duration = (end - start) / (1000 * 60); // minutes
-    
-    const pixelsPerHour = 60; // 60px = 2 slots à 30px
-    
-    return {
-      top: `${(startMinutes / 60) * pixelsPerHour}px`,
-      height: `${Math.max((duration / 60) * pixelsPerHour, 20)}px` // Minimum 20px height
-    };
-  };
+  const getEventsForDate = (date) => eventsForDay(events, date);
 
   // Navigation
   const goToPreviousMonth = () => {
@@ -402,14 +324,6 @@ function CalendarView() {
     return days;
   };
 
-  // Get events for a specific date
-  const getEventsForDate = (date) => {
-    return events.filter(event => {
-      const eventDate = new Date(event.start_time);
-      return eventDate.toDateString() === date.toDateString();
-    });
-  };
-
   // Check if date is today
   const isToday = (date) => {
     const today = new Date();
@@ -441,13 +355,6 @@ function CalendarView() {
       day: 'numeric', 
       month: 'long', 
       year: 'numeric' 
-    });
-  };
-
-  const formatTime = (dateStr) => {
-    return new Date(dateStr).toLocaleTimeString('de-DE', {
-      hour: '2-digit',
-      minute: '2-digit'
     });
   };
 
@@ -718,10 +625,10 @@ function CalendarView() {
                           key={event.id}
                           className="day-event"
                           style={{ borderLeftColor: getEventTypeColor(event.event_type) }}
-                          title={`${event.title} ${formatTime(event.start_time)}`}
+                          title={`${event.title} ${event.displayStart}`}
                         >
                           <span className="event-icon">{getEventTypeIcon(event.event_type)}</span>
-                          <span className="event-time">{formatTime(event.start_time)}</span>
+                          <span className="event-time">{event.displayStart}</span>
                           <span className="event-title">{event.title}</span>
                         </div>
                       ))}
@@ -770,7 +677,7 @@ function CalendarView() {
 
                     {/* Events */}
                     {dayInfo.events.map(event => {
-                      const position = getEventPosition(event);
+                      const position = event.position;
                       return (
                         <div
                           key={event.id}
@@ -786,7 +693,7 @@ function CalendarView() {
                           }}
                         >
                           <div className="week-event-time">
-                            {formatTime(event.start_time)}
+                            {event.displayStart}
                           </div>
                           <div className="week-event-title">
                             {getEventTypeIcon(event.event_type)} {event.title}
@@ -827,8 +734,8 @@ function CalendarView() {
                 ))}
 
                 {/* Events */}
-                {getDayEvents(currentDate).map(event => {
-                  const position = getEventPosition(event);
+                {getEventsForDate(currentDate).map(event => {
+                  const position = event.position;
                   return (
                     <div
                       key={event.id}
@@ -846,7 +753,7 @@ function CalendarView() {
                       <div className="day-event-header">
                         <span className="day-event-icon">{getEventTypeIcon(event.event_type)}</span>
                         <span className="day-event-time">
-                          {formatTime(event.start_time)} - {formatTime(event.end_time)}
+                          {event.displayStart} - {event.displayEnd}
                         </span>
                       </div>
                       <div className="day-event-title">{event.title}</div>
@@ -899,7 +806,7 @@ function CalendarView() {
                   </div>
                   <div className="event-details">
                     <div className="event-time-range">
-                      🕐 {formatTime(event.start_time)} - {formatTime(event.end_time)}
+                      🕐 {event.displayStart} - {event.displayEnd}
                     </div>
                     {event.location && (
                       <div className="event-location">📍 {event.location}</div>

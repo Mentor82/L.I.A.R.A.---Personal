@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, or_
 
 from core.database import get_db
 from core.dependencies import get_current_user, require_user_or_admin
@@ -118,7 +118,7 @@ def get_tasks(
     pending_count = count_query.filter(Task.completed == False).count()
     
     # Apply pagination
-    tasks = query.order_by(Task.created_at.desc()).offset(offset).limit(limit).all()
+    tasks = query.order_by(Task.created_at.desc(), Task.id.desc()).offset(offset).limit(limit).all()
     
     return {
         "tasks": tasks,
@@ -153,7 +153,8 @@ def get_daily_tasks(
     if current_user.role != UserRole.ADMIN:
         query = query.filter(Task.user_id == current_user.id)
     
-    tasks = query.order_by(Task.priority.desc(), Task.due_date.asc()).all()
+    priority = case({"high": 0, "medium": 1, "low": 2}, value=Task.priority, else_=3)
+    tasks = query.order_by(priority, Task.due_date.asc(), Task.id).all()
     
     return {
         "tasks": tasks,
@@ -235,6 +236,8 @@ def update_task(
     db_task = _get_owned_task(db, task_id, current_user)
 
     update_data = task_update.model_dump(exclude_unset=True)
+    if any(update_data.get(field, True) is None for field in ("title", "completed", "priority", "tags")):
+        raise HTTPException(status_code=400, detail="Pflichtfelder dürfen nicht null sein.")
     for field, value in update_data.items():
         setattr(db_task, field, value)
 

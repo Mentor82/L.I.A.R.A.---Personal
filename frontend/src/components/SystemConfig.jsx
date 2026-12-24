@@ -1,3 +1,4 @@
+import { sessionFetch } from '../services/sessionFetch.js';
 import { useState, useEffect } from 'react';
 import './SystemConfig.css';
 
@@ -46,11 +47,7 @@ function SystemConfig() {
 
   const fetchConfig = async () => {
     try {
-      const response = await fetch('/api/admin/config', {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
-        }
-      });
+      const response = await sessionFetch('/api/admin/config');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       
@@ -97,11 +94,7 @@ function SystemConfig() {
 
   const fetchModels = async () => {
     try {
-      const response = await fetch('/api/chat/models', {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
-        }
-      });
+      const response = await sessionFetch('/api/chat/models');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       setModels(data.models || []);
@@ -138,15 +131,21 @@ function SystemConfig() {
         ollama_pull_on_start: config.ollama.pullOnStart,
       };
       
-      const response = await fetch('/api/admin/config', {
+      const response = await sessionFetch('/api/admin/config', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('liara_token')}`
         },
         body: JSON.stringify(payload)
       });
       
+      if (response.status === 422) {
+        const { detail } = await response.json();
+        if (typeof detail === 'string') {
+          setMessage({ type: 'error', text: detail });
+          return;
+        }
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       
       setMessage({ type: 'success', text: 'Konfiguration erfolgreich gespeichert!' });
@@ -263,15 +262,15 @@ function SystemConfig() {
           </div>
 
           <div className="config-item full-width">
-            <label className="config-label halo-mono">System Prompt (Optional)</label>
+            <label className="config-label halo-mono">Systemprompt für angemeldete Nutzer (optional)</label>
             <textarea
               value={config.system.systemPrompt}
               onChange={(e) => updateConfig('system', 'systemPrompt', e.target.value)}
               className="config-textarea"
-              placeholder="Globaler System-Prompt für alle Chats..."
+              placeholder="Leer lassen für den Standardprompt"
               rows="4"
             />
-            <span className="config-hint">Wird allen Konversationen vorangestellt</span>
+            <span className="config-hint">Gilt für den normalen Chat ohne Streaming. Gastchats haben einen eigenen Prompt.</span>
           </div>
         </div>
       </div>

@@ -1,3 +1,4 @@
+import { apiFetch } from '../services/api.js';
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import RecentActivities from './dashboard/RecentActivities';
@@ -10,18 +11,12 @@ function AdminDashboard() {
 
   const fetchDashboardData = async () => {
     try {
-      const authHeader = { 'Authorization': `Bearer ${localStorage.getItem('liara_token')}` };
-      const [healthRes, statsRes] = await Promise.all([
-        fetch('/api/admin/health/summary', { headers: authHeader }),
-        fetch('/api/dashboard/stats', { headers: authHeader }),
+      const [healthData, statsData] = await Promise.all([
+        apiFetch('/admin/health/summary'),
+        apiFetch('/dashboard/stats'),
       ]);
-
-      const healthData = await healthRes.json();
       setHealth(healthData);
-
-      const statsData = await statsRes.json();
       setStats(statsData);
-
       setLoading(false);
     } catch (error) {
       console.error('Failed to fetch dashboard data:', error);
@@ -127,7 +122,7 @@ function AdminDashboard() {
               Ollama verfügbar
             </div>
           </div>
-          <Link to="/admin/models" className="stat-link">Verwalten →</Link>
+          <Link to="/admin/models" aria-label="Modelle verwalten" className="stat-link">Verwalten →</Link>
         </div>
 
         <div className="stat-card halo-panel">
@@ -158,15 +153,15 @@ function AdminDashboard() {
             </div>
           </Link>
 
-          <Link to="/admin/models" className="quick-action-card halo-panel">
+          <Link to="/admin/models?view=download" className="quick-action-card halo-panel">
             <div className="quick-action-icon">📥</div>
-            <div className="quick-action-title">AI Model laden</div>
+            <div className="quick-action-title">Modell laden</div>
             <div className="quick-action-desc halo-mono">
-              Ollama Model pullen
+              Ollama-Katalog öffnen
             </div>
           </Link>
 
-          <Link to="/admin/config" className="quick-action-card halo-panel">
+          <Link to="/admin/system" className="quick-action-card halo-panel">
             <div className="quick-action-icon">⚙️</div>
             <div className="quick-action-title">Einstellungen</div>
             <div className="quick-action-desc halo-mono">

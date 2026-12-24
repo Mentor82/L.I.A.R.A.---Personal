@@ -1,3 +1,6 @@
+import { sessionFetch } from './sessionFetch.js';
+import { interactionLabel } from '../utils/moodLabels.js';
+
 /**
  * Sentiment Analysis Service - Live Stimmungserkennung
  * 
@@ -12,29 +15,22 @@ const API_BASE = '/api';
  * @param {boolean} includeMoodRecommendation - Mood-Empfehlung inkludieren?
  * @returns {Promise<Object>} Sentiment-Analyse
  */
-export async function analyzeSentiment(text, includeMoodRecommendation = true) {
+export async function analyzeSentiment(text, includeMoodRecommendation = true, signal) {
   try {
-    const token = localStorage.getItem('liara_token');
-    
-    const response = await fetch(`${API_BASE}/sentiment/analyze`, {
+    const response = await sessionFetch(API_BASE + '/sentiment/analyze', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`
-      },
-      body: JSON.stringify({
-        text,
-        include_mood_recommendation: includeMoodRecommendation
-      })
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, include_mood_recommendation: includeMoodRecommendation })
     });
-    
+
     if (!response.ok) {
       throw new Error(`Sentiment analysis failed: ${response.status}`);
     }
     
     return await response.json();
   } catch (error) {
-    console.error('❌ Sentiment analysis error:', error);
+    if (error.name !== 'AbortError') console.error('Sentiment analysis error:', error);
     return null;
   }
 }
@@ -171,6 +167,13 @@ export const SENTIMENT_COLORS = {
   'confused': '#6366f1'        // Blau
 };
 
+const signalLabels = {
+  unclear_emoji: 'Bezug unklar',
+  ...Object.fromEntries(['not_addressed', 'mail_hint', 'ambiguous_feedback', 'request_pause', 'qualified_feedback',
+    'reported_emotion', 'assistant_feelings']
+    .map(key => [key, interactionLabel(key)])),
+};
+
 /**
  * Formatiere Sentiment für UI-Anzeige
  * @param {Object} sentiment - Sentiment-Objekt
@@ -180,9 +183,13 @@ export function formatSentiment(sentiment) {
   if (!sentiment) return null;
   
   return {
-    emoji: SENTIMENT_EMOJIS[sentiment.category] || '😐',
+    emoji: sentiment.signal === 'unclear_emoji' ? '😡' : SENTIMENT_EMOJIS[sentiment.category] || '😐',
     color: SENTIMENT_COLORS[sentiment.category] || '#94a3b8',
-    categoryText: sentiment.category.replace('_', ' ').toUpperCase(),
+    categoryText: signalLabels[sentiment.signal] ?? ({
+      very_positive: 'Sehr positiv', positive: 'Positiv', neutral: 'Neutral',
+      negative: 'Kritisch', very_negative: 'Sehr negativ', anxious: 'Angespannt',
+      excited: 'Begeistert', confused: 'Unsicher',
+    })[sentiment.category] ?? 'Unklar',
     scoreText: sentiment.score > 0 ? `+${sentiment.score}` : sentiment.score.toString(),
     confidencePercent: Math.round(sentiment.confidence * 100),
     intensityPercent: Math.round(sentiment.emotion_intensity * 100)
@@ -195,23 +202,18 @@ export function formatSentiment(sentiment) {
  * @param {Function} callback - Callback mit Sentiment-Ergebnis
  * @param {number} delay - Debounce-Delay in ms (default: 500)
  */
-let sentimentDebounceTimer = null;
-
 export function analyzeSentimentDebounced(text, callback, delay = 500) {
-  // Clear existing timer
-  if (sentimentDebounceTimer) {
-    clearTimeout(sentimentDebounceTimer);
-  }
-  
-  // Set new timer
-  sentimentDebounceTimer = setTimeout(async () => {
-    if (text && text.trim().length >= 5) {  // Min 5 Zeichen
-      const result = await analyzeSentiment(text);
-      if (result && callback) {
-        callback(result);
-      }
-    }
+  const draft = text.trim();
+  if (!draft || draft.length > 5000) return undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(async () => {
+    const result = await analyzeSentiment(draft, false, controller.signal);
+    if (!controller.signal.aborted) callback(result);
   }, delay);
+  return () => {
+    clearTimeout(timer);
+    controller.abort();
+  };
 }
 
 export default {

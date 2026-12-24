@@ -1,3 +1,4 @@
+import { moodLabel } from '../../utils/moodLabels';
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import MarkdownMessage from '../MarkdownMessage';
@@ -28,13 +29,15 @@ export function TaskListBlock({ tasks, onToggle }) {
         <ul className="task-list-content">
           {tasks.map((item) => (
             <li key={item.id} className={`task-list-item ${item.done ? 'done' : ''}`}>
-              <input
-                type="checkbox"
-                checked={!!item.done}
-                disabled={!onToggle}
-                onChange={onToggle ? () => onToggle(item.id, !item.done) : undefined}
-              />
-              <span>{renderInlineMarkdown(item.label)}</span>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!!item.done}
+                  disabled={!onToggle}
+                  onChange={onToggle ? () => onToggle(item.id, !item.done) : undefined}
+                />
+                <span>{renderInlineMarkdown(item.label)}</span>
+              </label>
             </li>
           ))}
         </ul>
@@ -245,7 +248,7 @@ export function ChatBubbleFooter({ model, mood, tokens, content, thinking }) {
     <div className="bubble-footer">
       <div className="bubble-footer-left">
         {model && <span className="bubble-model">🤖 {model}</span>}
-        {mood && <span className="bubble-mood"> · 🌙 {mood}</span>}
+        {mood && <span className="bubble-mood"> · 🌙 {moodLabel(mood)}</span>}
       </div>
       {tok && (
         <div

@@ -155,6 +155,7 @@ See [DEPLOYMENT_GUIDE_v2.7.0.md](./DEPLOYMENT_GUIDE_v2.7.0.md) for detailed inst
 - [CHANGELOG.md](./CHANGELOG.md) - Version history
 
 ### Technical Docs
+- [Mood26 regression suite](./app/tests/mood26/README.md) - Frozen chat cases, offline checks and optional LiNeP comparison
 - [4D_MEMORY_SYSTEM.md](./docs/4D_MEMORY_SYSTEM.md) - Memory architecture
 - [API.md](./docs/API.md) - API documentation
 - [NLP_SYSTEM.md](./docs/NLP_SYSTEM.md) - Intent detection & NLP

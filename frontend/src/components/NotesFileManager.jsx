@@ -1,17 +1,22 @@
-import React, { useState, useEffect } from 'react';
+import NoteTagInput from './NoteTagInput';
+import React, { useMemo, useState, useEffect, useRef } from 'react';
+import { cleanNoteHtml } from '../utils/noteHtml';
+import { mergeNoteTags, loadNotes, buildCategoryTree, filterNotesByCategory, stripHtml } from '../utils/noteFilters';
 import { useNavigate } from 'react-router-dom';
 import { notesAPI, moodAPI } from '../services/api';
 import LexicalEditor from './LexicalEditor';
 import './NotesFileManager.css';
+import './NotesModals.css';
 
 const NotesFileManager = () => {
   const navigate = useNavigate();
   const [notes, setNotes] = useState([]);
-  const [categories, setCategories] = useState([]);
   const [selectedCategory, setSelectedCategory] = useState('all');
-  const [filteredNotes, setFilteredNotes] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [showModal, setShowModal] = useState(false);
+  const dialogRef = useRef(null);
+  const [validateForm, setValidateForm] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [modalMode, setModalMode] = useState('create');
   const [formData, setFormData] = useState({
     title: '',
@@ -31,24 +36,30 @@ const NotesFileManager = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [noteToDelete, setNoteToDelete] = useState(null);
 
+  const [errorMessage, setErrorMessage] = useState('');
+  const pendingRequest = useRef(null);
+
   useEffect(() => {
     fetchNotes();
     fetchMood();
+    return () => pendingRequest.current?.abort();
   }, []);
 
-  useEffect(() => {
-    filterNotesByCategory();
-  }, [selectedCategory, notes, sortBy, showPinnedOnly, showArchivedOnly, searchQuery]);
+  const categories = useMemo(() => buildCategoryTree(notes), [notes]);
+  const filteredNotes = useMemo(() => filterNotesByCategory(notes, {
+    selectedCategory, sortBy, showPinnedOnly, showArchivedOnly, searchQuery
+  }), [notes, selectedCategory, sortBy, showPinnedOnly, showArchivedOnly, searchQuery]);
 
   const fetchNotes = async () => {
+    pendingRequest.current?.abort();
+    const controller = new AbortController();
+    pendingRequest.current = controller;
+    setErrorMessage('');
     try {
-      const data = await notesAPI.getAll();
-      console.log('Fetched notes:', data);
-      const notesArray = Array.isArray(data) ? data : (data.notes || []);
-      setNotes(notesArray);
-      buildCategoryTree(notesArray);
-    } catch (error) {
-      console.error('Error fetching notes:', error);
+      const result = await loadNotes(params => notesAPI.getAll(params, controller));
+      if (!controller.signal.aborted) setNotes(result);
+    } catch {
+      if (!controller.signal.aborted) setErrorMessage('Notizen konnten nicht geladen werden.');
     }
   };
 
@@ -59,115 +70,6 @@ const NotesFileManager = () => {
     } catch (error) {
       console.error('Error fetching mood:', error);
     }
-  };
-
-  const buildCategoryTree = (notesList) => {
-    const categoryMap = new Map();
-    
-    notesList.forEach(note => {
-      if (note.category) {
-        const parts = note.category.split('/').filter(p => p.trim());
-        let path = '';
-        
-        parts.forEach((part, index) => {
-          const parentPath = path;
-          path = path ? `${path}/${part}` : part;
-          
-          if (!categoryMap.has(path)) {
-            categoryMap.set(path, {
-              name: part,
-              path: path,
-              parent: parentPath || null,
-              children: [],
-              level: index
-            });
-          }
-        });
-      }
-    });
-
-    const tree = [];
-    categoryMap.forEach((category) => {
-      if (category.parent) {
-        const parent = categoryMap.get(category.parent);
-        if (parent) {
-          parent.children.push(category);
-        }
-      } else {
-        tree.push(category);
-      }
-    });
-
-    setCategories(tree);
-  };
-
-  const filterNotesByCategory = () => {
-    let filtered = [];
-    
-    if (selectedCategory === 'all') {
-      filtered = [...notes];
-    } else {
-      filtered = notes.filter(note => {
-        if (!note.category) return false;
-        return note.category === selectedCategory || 
-               note.category.startsWith(selectedCategory + '/');
-      });
-    }
-
-    // Apply filters
-    if (showPinnedOnly) {
-      filtered = filtered.filter(note => note.is_pinned);
-    }
-    if (showArchivedOnly) {
-      filtered = filtered.filter(note => note.is_archived);
-    } else {
-      // By default, hide archived notes
-      filtered = filtered.filter(note => !note.is_archived);
-    }
-
-    // Client-side search over title/content/tags - notes are already all
-    // loaded via getAll(), so there's no round-trip cost to filtering here
-    // rather than hitting the backend's own GET /notes/search.
-    const query = searchQuery.trim().toLowerCase();
-    if (query) {
-      filtered = filtered.filter(note => {
-        const titleMatch = (note.title || '').toLowerCase().includes(query);
-        const contentMatch = stripHtml(note.content || '').toLowerCase().includes(query);
-        const tagMatch = (note.tags || []).some(tag => tag.toLowerCase().includes(query));
-        return titleMatch || contentMatch || tagMatch;
-      });
-    }
-
-    // Apply sorting
-    filtered = sortNotes(filtered);
-    
-    setFilteredNotes(filtered);
-  };
-
-  const sortNotes = (notesList) => {
-    const sorted = [...notesList];
-    
-    // Always put pinned notes first
-    sorted.sort((a, b) => {
-      if (a.is_pinned && !b.is_pinned) return -1;
-      if (!a.is_pinned && b.is_pinned) return 1;
-      
-      // Then apply selected sorting
-      switch (sortBy) {
-        case 'date-desc':
-          return new Date(b.updated_at || b.created_at) - new Date(a.updated_at || a.created_at);
-        case 'date-asc':
-          return new Date(a.updated_at || a.created_at) - new Date(b.updated_at || b.created_at);
-        case 'title-asc':
-          return (a.title || '').localeCompare(b.title || '');
-        case 'category':
-          return (a.category || '').localeCompare(b.category || '');
-        default:
-          return 0;
-      }
-    });
-    
-    return sorted;
   };
 
   const toggleCategory = (path) => {
@@ -221,6 +123,21 @@ const NotesFileManager = () => {
     });
   };
 
+  useEffect(() => {
+    if (!showModal) return;
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    dialog.querySelector('input').focus();
+    return () => dialog.close();
+  }, [showModal]);
+
+  const openEditor = () => {
+    setTagInput('');
+    setValidateForm(false);
+    setSaveError('');
+    setShowModal(true);
+  };
+
   const handleCreateNote = () => {
     setModalMode('create');
     setFormData({
@@ -230,8 +147,7 @@ const NotesFileManager = () => {
       subcategory: '',
       tags: []
     });
-    setTagInput('');
-    setShowModal(true);
+    openEditor();
   };
 
   const handleEditNote = (note) => {
@@ -248,21 +164,7 @@ const NotesFileManager = () => {
       subcategory: subcategory,
       tags: note.tags || []
     });
-    setTagInput('');
-    setShowModal(true);
-  };
-
-  const handleAddTag = () => {
-    const tag = tagInput.trim();
-    if (!tag) return;
-    if (!formData.tags.includes(tag)) {
-      setFormData({ ...formData, tags: [...formData.tags, tag] });
-    }
-    setTagInput('');
-  };
-
-  const handleRemoveTag = (tag) => {
-    setFormData({ ...formData, tags: formData.tags.filter(t => t !== tag) });
+    openEditor();
   };
 
   const openOriginChat = (sessionId) => {
@@ -282,8 +184,8 @@ const NotesFileManager = () => {
     try {
       await notesAPI.delete(noteToDelete.id);
       fetchNotes();
-    } catch (error) {
-      console.error('Error deleting note:', error);
+    } catch {
+      setErrorMessage('Die Notiz konnte nicht gelöscht werden.');
     } finally {
       setNoteToDelete(null);
     }
@@ -293,8 +195,8 @@ const NotesFileManager = () => {
     try {
       await notesAPI.update(note.id, { is_archived: !note.is_archived });
       fetchNotes();
-    } catch (error) {
-      console.error('Error archiving note:', error);
+    } catch {
+      setErrorMessage('Die Notiz konnte nicht aktualisiert werden.');
     }
   };
 
@@ -302,24 +204,34 @@ const NotesFileManager = () => {
     try {
       await notesAPI.update(note.id, { is_pinned: !note.is_pinned });
       fetchNotes();
-    } catch (error) {
-      console.error('Error pinning note:', error);
+    } catch {
+      setErrorMessage('Die Notiz konnte nicht aktualisiert werden.');
     }
   };
+
+  const category = [formData.category, formData.subcategory].join('/')
+    .split('/').map(part => part.trim()).filter(Boolean).join('/');
+  const title = formData.title.trim();
+  const validate = () => {
+    if (!title) return 'Bitte gib einen Titel ein.';
+    if (!stripHtml(cleanNoteHtml(formData.content))) return 'Bitte gib einen Inhalt ein.';
+    if (category.length > 100) return 'Die Kategorie darf höchstens 100 Zeichen enthalten.';
+    return '';
+  };
+  const formError = validateForm && validate();
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
-
-    const fullCategory = formData.subcategory
-      ? `${formData.category}/${formData.subcategory}`.replace(/^\/+|\/+$/g, '')
-      : formData.category;
-
+    setSaveError('');
+    if (validate()) {
+      setValidateForm(true);
+      return;
+    }
+    const content = cleanNoteHtml(formData.content);
     const noteData = {
-      title: formData.title,
-      content: formData.content,
-      category: fullCategory,
-      tags: formData.tags
+      title, content, category: category || null,
+      tags: mergeNoteTags(formData.tags, tagInput)
     };
 
     setIsSubmitting(true);
@@ -331,19 +243,11 @@ const NotesFileManager = () => {
       }
       setShowModal(false);
       fetchNotes();
-    } catch (error) {
-      console.error('Error saving note:', error);
+    } catch {
+      setSaveError('Die Notiz konnte nicht gespeichert werden.');
     } finally {
       setIsSubmitting(false);
     }
-  };
-
-  const stripHtml = (html) => {
-    if (!html) return '';
-    const temp = document.createElement('div');
-    temp.innerHTML = html;
-    const text = temp.textContent || temp.innerText || '';
-    return text.replace(/\s+/g, ' ').trim();
   };
 
   const truncateContent = (html, maxLength = 120) => {
@@ -426,6 +330,7 @@ const NotesFileManager = () => {
         </div>
 
         <div className="main-content">
+          {!showModal && errorMessage && <p role="alert">{errorMessage}</p>}
           <div className="content-header">
             <div className="header-left">
               <h3>
@@ -588,19 +493,30 @@ const NotesFileManager = () => {
       </div>
 
       {showModal && (
-        <div className="modal-overlay" onClick={() => setShowModal(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>{modalMode === 'create' ? 'Neue Notiz' : 'Notiz bearbeiten'}</h3>
-              <button className="modal-close" onClick={() => setShowModal(false)}>
-                ×
-              </button>
-            </div>
-            <form onSubmit={handleSubmit}>
+        <dialog
+          ref={dialogRef}
+          className="note-editor-dialog"
+          aria-labelledby="note-editor-title"
+          onCancel={event => {
+            event.preventDefault();
+            if (!isSubmitting) setShowModal(false);
+          }}
+          onClick={event => {
+            if (event.target === event.currentTarget && !isSubmitting) setShowModal(false);
+          }}
+        >
+          <div className="modal-header">
+            <h3 id="note-editor-title">{modalMode === 'create' ? 'Neue Notiz' : 'Notiz bearbeiten'}</h3>
+            <button type="button" className="modal-close" aria-label="Schließen"
+              disabled={isSubmitting} onClick={() => setShowModal(false)}>×</button>
+          </div>
+          <form onSubmit={handleSubmit} noValidate>
+            <div className="note-editor-fields">
               <div className="form-group">
                 <label>Titel</label>
                 <input
                   type="text"
+                  maxLength={255}
                   value={formData.title}
                   onChange={(e) => setFormData({...formData, title: e.target.value})}
                   placeholder="Notiz-Titel eingeben..."
@@ -608,77 +524,55 @@ const NotesFileManager = () => {
                 />
               </div>
 
-              <div className="form-group">
-                <label>Kategorie</label>
-                <select
-                  value={formData.category}
-                  onChange={(e) => setFormData({...formData, category: e.target.value})}
-                >
-                  <option value="">Keine Kategorie</option>
-                  {categories.map(cat => (
-                    <option key={cat.path} value={cat.path}>
-                      {cat.path}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <div className="note-editor-category">
+                <div className="form-group">
+                  <label>Kategorie</label>
+                  <input list="note-categories" value={formData.category}
+                    onChange={e => setFormData({...formData, category: e.target.value})}
+                    placeholder="Keine Kategorie" />
+                  <datalist id="note-categories">
+                    {[...new Set(notes.map(note => note.category).filter(Boolean))].map(path => (
+                      <option key={path} value={path} />
+                    ))}
+                  </datalist>
+                </div>
 
-              <div className="form-group">
-                <label>Unterkategorie (optional)</label>
-                <input
-                  type="text"
-                  value={formData.subcategory}
-                  onChange={(e) => setFormData({...formData, subcategory: e.target.value})}
-                  placeholder="z.B. 'Meeting' oder 'Ideen'"
-                />
-              </div>
-
-              <div className="form-group">
-                <label>Tags (optional)</label>
-                <div className="tag-input-group">
+                <div className="form-group">
+                  <label>Unterkategorie (optional)</label>
                   <input
                     type="text"
-                    value={tagInput}
-                    onChange={(e) => setTagInput(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddTag(); } }}
-                    placeholder="Tag eingeben und Enter drücken..."
+                    value={formData.subcategory}
+                    onChange={(e) => setFormData({...formData, subcategory: e.target.value})}
+                    placeholder="z.B. 'Meeting' oder 'Ideen'"
                   />
-                  <button type="button" onClick={handleAddTag} className="add-tag-btn">+</button>
                 </div>
-                {formData.tags.length > 0 && (
-                  <div className="tags-display">
-                    {formData.tags.map(tag => (
-                      <span key={tag} className="tag">
-                        {tag}
-                        <button type="button" onClick={() => handleRemoveTag(tag)}>×</button>
-                      </span>
-                    ))}
-                  </div>
-                )}
               </div>
+
+              <NoteTagInput tags={formData.tags} setFormData={setFormData}
+                tagInput={tagInput} setTagInput={setTagInput} />
 
               <div className="form-group">
                 <label>Inhalt</label>
                 <LexicalEditor
                   value={formData.content || ''}
-                  onChange={(html) => setFormData({...formData, content: html})}
+                  onChange={(html) => setFormData(data => ({...data, content: html}))}
                   placeholder="Notiz-Inhalt eingeben..."
                 />
               </div>
-
-              <div className="modal-actions">
-                <button type="button" className="btn-cancel" onClick={() => setShowModal(false)} disabled={isSubmitting}>
-                  Abbrechen
-                </button>
-                <button type="submit" className="btn-save" disabled={isSubmitting}>
-                  {isSubmitting
-                    ? (modalMode === 'create' ? 'Erstelle...' : 'Speichere...')
-                    : (modalMode === 'create' ? 'Erstellen' : 'Speichern')}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+            </div>
+            <div className="note-editor-actions">
+              {(formError || saveError) && <p role="alert">{formError || saveError}</p>}
+              <button type="button" className="btn-cancel" onClick={() => setShowModal(false)} disabled={isSubmitting}>
+                Abbrechen
+              </button>
+              <button type="submit" className="btn-save" disabled={isSubmitting}>
+                {isSubmitting
+                  ? (modalMode === 'create' ? 'Erstelle...' : 'Speichere...')
+                  : (modalMode === 'create' ? 'Erstellen' : 'Speichern')}
+              </button>
+            </div>
+          </form>
+        </dialog>
       )}
 
       {/* View Note Modal */}
@@ -702,7 +596,7 @@ const NotesFileManager = () => {
             <div className="view-content">
               <div 
                 className="view-html-content"
-                dangerouslySetInnerHTML={{ __html: viewNote.content || 'Kein Inhalt' }}
+                dangerouslySetInnerHTML={{ __html: cleanNoteHtml(viewNote.content) || 'Kein Inhalt' }}
               />
               <div className="view-meta">
                 {viewNote.category && (

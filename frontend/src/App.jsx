@@ -43,6 +43,7 @@ const VisionDetect = lazy(() => import('./components/VisionDetect'))
 const ActivityLogs = lazy(() => import('./components/ActivityLogs'))
 const LogReader = lazy(() => import('./components/admin/LogReader'))
 const AdminLayout = lazy(() => import('./components/AdminLayout'))
+const AdminModels = lazy(() => import('./components/AdminModels'))
 const AdminDashboard = lazy(() => import('./components/AdminDashboard'))
 const UserManagement = lazy(() => import('./components/UserManagement'))
 const SystemConfig = lazy(() => import('./components/SystemConfig'))
@@ -263,7 +264,7 @@ function App() {
       : `/login?redirect=${encodeURIComponent(originalPath)}`
 
     return (
-      <Router>
+      <Router key="public">
         <Suspense fallback={<PageLoader />}>
           <Routes>
             <Route path="/" element={<LandingPage onLogin={handleLogin} />} />
@@ -290,7 +291,7 @@ function App() {
                    user.username?.charAt(0)?.toUpperCase() || 'U'
 
   return (
-    <Router>
+    <Router key="session">
       <ViewModeProvider>
         <TerminalDockProvider>
           <AuthenticatedApp
@@ -325,7 +326,7 @@ function AuthenticatedApp({
         <Suspense fallback={<PageLoader />}>
           <Routes>
             <Route path="/" element={<Navigate to="/chat" replace />} />
-            <Route path="/chat" element={isGuest ? <GuestChat /> : <MobileChat user={user} onLogout={handleLogout} />} />
+            <Route path="/chat" element={isGuest ? <GuestChat /> : <MobileChat key={user.id} user={user} onLogout={handleLogout} />} />
             <Route path="/workspace" element={<MobileWorkspace />} />
             <Route path="/settings" element={<MobileSettings user={user} onLogout={handleLogout} />} />
             <Route path="/config" element={<MobileSettings user={user} onLogout={handleLogout} />} />
@@ -409,7 +410,7 @@ function AuthenticatedApp({
         <Suspense fallback={<PageLoader />}>
           <Routes>
             <Route path="/" element={<Navigate to="/chat" replace />} />
-            <Route path="/chat" element={isGuest ? <GuestChat /> : <Chat />} />
+            <Route path="/chat" element={isGuest ? <GuestChat /> : <Chat key={user.id} user={user} />} />
             {!isGuest && (
               <>
                 <Route path="/mood" element={<MoodDashboard />} />
@@ -433,6 +434,8 @@ function AuthenticatedApp({
                 <Route index element={<AdminDashboard />} />
                 <Route path="dashboard" element={<AdminDashboard />} />
                 <Route path="users" element={<UserManagement />} />
+                <Route path="models" element={<AdminModels />} />
+                <Route path="config" element={<Navigate to="/admin/system" replace />} />
                 <Route path="system" element={<SystemConfig />} />
                 <Route path="agents" element={<AgentProfiles />} />
                 <Route path="logs" element={<LogReader />} />

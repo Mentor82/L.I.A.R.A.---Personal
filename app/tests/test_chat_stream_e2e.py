@@ -48,7 +48,9 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
 
         mock_mood_state = MagicMock()
         mock_mood_state.current_mood = "neutral"
-        mock_mood_state.intensity = 1.0
+        mock_mood_state.updated_at = None
+        mock_mood_state.mood_intensity = 1.0
+        self.mock_db.query.return_value.filter_by.return_value.first.return_value = None
         mock_mood_state.confidence = 1.0
         self.mock_db.query.return_value.filter.return_value.first.return_value = mock_mood_state
         self.mock_db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = mock_mood_state
@@ -112,7 +114,7 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
              patch("api.routers.chat_streaming.httpx.AsyncClient", return_value=mock_client), \
              patch("api.routers.chat_streaming.get_model_num_predict", new_callable=AsyncMock, return_value=2048), \
              patch("services.chat_stream.generator_stage.model_supports_tools", new_callable=AsyncMock, return_value=False), \
-             patch("services.chat_stream.generator_stage.save_artifact", return_value="architecture.md"):
+             patch("services.chat_stream.generator_helpers.save_artifact", return_value="architecture.md") as save_artifact:
 
             events = []
             generator = stream_ollama_response(
@@ -159,6 +161,8 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(artifact_events), 1)
         self.assertEqual(artifact_events[0]["title"], "Architecture")
         self.assertEqual(artifact_events[0]["filename"], "architecture.md")
+        save_artifact.assert_called_once()
+        self.assertEqual(save_artifact.call_args.args[:3], (1, 42, "Architecture"))
 
         # Verify visible content does NOT contain raw tags
         full_visible_content = "".join([e.get("text", "") for e in events if e.get("type") == "content"])
@@ -180,7 +184,7 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
         Turn 2 passes that history into subsequent LLM calls.
         """
         tool_call_payload = {
-            "name": "web_search",
+            "name": "wikipedia_search",
             "arguments": {"query": "Liara Python architecture"}
         }
 
@@ -408,8 +412,8 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
         and the model does not execute unconsented actions.
         """
         tool_call_payload = {
-            "name": "workspace_run_command",
-            "arguments": {"command": "rm -rf /tmp/test"}
+            "name": "workspace_read_file",
+            "arguments": {"path": "test.txt"}
         }
 
         turn_chunks_iter1 = [
@@ -456,7 +460,7 @@ class TestChatStreamE2E(unittest.IsolatedAsyncioTestCase):
 
             events = []
             generator = stream_ollama_response(
-                message="Lösche das Verzeichnis",
+                message="Lies die Datei test.txt",
                 model="gpt-oss:20b-cloud",
                 session_id=400,
                 user_id=1,

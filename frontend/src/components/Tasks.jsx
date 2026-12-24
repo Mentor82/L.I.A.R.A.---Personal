@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { tasksAPI, moodAPI, calendarAPI } from '../services/api';
+import { toLocalDateTimeInput } from '../utils/calendarDays.js';
+import { loadTasks, taskList, taskLists, visibleTasks, withList } from '../utils/taskList.js';
 import './Tasks.css';
 
 // TaskCard Component with modern design
@@ -23,19 +25,13 @@ function TaskCard({ task, onComplete, onEdit, onDelete, onCreateEvent }) {
     };
   }, [showMenu]);
 
-  const getListFromTags = (tags) => {
-    if (!tags || tags.length === 0) return 'Allgemein';
-    const availableLists = ['Allgemein', 'Arbeit', 'Privat', 'Urlaub', 'Einkaufen', 'Gesundheit'];
-    const listTag = tags.find(tag => availableLists.includes(tag));
-    return listTag || tags[0] || 'Allgemein';
-  };
-
   const formatDueDate = (dueDateStr) => {
     if (!dueDateStr) return null;
     const dueDate = new Date(dueDateStr);
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000);
+    const tomorrow = new Date(today);
+    tomorrow.setDate(today.getDate() + 1);
     const dueDay = new Date(dueDate.getFullYear(), dueDate.getMonth(), dueDate.getDate());
 
     let dateStr = '';
@@ -71,7 +67,7 @@ function TaskCard({ task, onComplete, onEdit, onDelete, onCreateEvent }) {
     return labels[priority] || 'Mittel';
   };
 
-  const taskList = getListFromTags(task.tags);
+  const list = taskList(task.tags);
   const dueInfo = formatDueDate(task.due_date);
   const categoryColor = '#667eea'; // Default blue for category
 
@@ -87,16 +83,15 @@ function TaskCard({ task, onComplete, onEdit, onDelete, onCreateEvent }) {
             type="checkbox"
             className="task-checkbox-modern"
             checked={task.completed}
-            onChange={(e) => {
-              e.stopPropagation();
-              onComplete(task.id, task.completed);
-            }}
+            aria-label={task.title}
+            onClick={e => e.stopPropagation()}
+            onChange={() => onComplete(task.id, task.completed)}
           />
         </div>
 
         <div className="task-card-content">
           {/* Project/List Name - Small, above title */}
-          <div className="task-card-list">{taskList}</div>
+          <div className="task-card-list">{list}</div>
 
           {/* Title - Main focus */}
           <div className="task-card-title">{task.title}</div>
@@ -110,7 +105,7 @@ function TaskCard({ task, onComplete, onEdit, onDelete, onCreateEvent }) {
           <div className="task-card-badges">
             {/* Category Badge */}
             <span className="task-badge task-badge-category" style={{ backgroundColor: `${categoryColor}20`, color: categoryColor, borderColor: `${categoryColor}40` }}>
-              📁 Allgemein
+              📁 {list}
             </span>
 
             {/* Priority Badge */}
@@ -216,24 +211,31 @@ function Tasks() {
     tags: []
   });
   const [mood, setMood] = useState(null);
-  const [availableLists] = useState(['Allgemein', 'Arbeit', 'Privat', 'Urlaub', 'Einkaufen', 'Gesundheit']);
+  const [revision, setRevision] = useState(0);
+  const pendingChanges = useRef(new Set());
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
   const [taskToDelete, setTaskToDelete] = useState(null);
 
-  // Format a Date as "YYYY-MM-DDTHH:MM" using its LOCAL fields, for
-  // datetime-local inputs. toISOString() converts to UTC first, which
-  // shifts the displayed/sent time by the timezone offset (same bug
-  // already fixed in CalendarView.jsx).
-  const toLocalDateTimeInput = (date) => {
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  };
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    loadTasks(tasksAPI, filter, signal)
+      .then(rows => { if (!signal.aborted) setTasks(rows); })
+      .catch(error => {
+        if (!signal.aborted) {
+          setTasks([]);
+          setErrorMessage('Fehler beim Laden der Aufgaben: ' + error.message);
+        }
+      })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [filter, revision]);
 
   useEffect(() => {
-    fetchTasks();
     fetchMood();
-  }, [filter]);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('tasks_filter', filter);
@@ -256,41 +258,14 @@ function Tasks() {
     }
   };
 
-  const fetchTasks = async () => {
-    setLoading(true);
-    try {
-      // "today"/"week" have their own server-side endpoints (already
-      // correctly filtered by due_date) - using them instead of getAll()
-      // avoids the same pagination cliff already fixed in the calendar:
-      // getAll() defaults to the 100 most-recently-created tasks, so an
-      // older-but-still-due task could silently fall outside that window
-      // and never show up in these views.
-      let data;
-      if (filter === 'today') {
-        data = await tasksAPI.getDaily();
-      } else if (filter === 'week') {
-        data = await tasksAPI.getWeekly();
-      } else {
-        const filters = { limit: 500 };
-        if (filter === 'pending') filters.completed = false;
-        if (filter === 'completed') filters.completed = true;
-        data = await tasksAPI.getAll(filters);
-      }
-      setTasks(data.tasks || []);
-    } catch (error) {
-      console.error('Failed to fetch tasks:', error);
-    }
-    setLoading(false);
-  };
+  const refreshTasks = () => setRevision(value => value + 1);
 
   const handleCreate = async (e) => {
     e.preventDefault();
     if (!newTask.title.trim()) return;
 
     try {
-      const tags = newTask.list && !newTask.tags.includes(newTask.list) 
-        ? [...newTask.tags, newTask.list] 
-        : newTask.tags;
+      const tags = withList(newTask.tags, newTask.list);
 
       await tasksAPI.create({
         ...newTask,
@@ -307,7 +282,7 @@ function Tasks() {
         tags: [] 
       });
       setShowCreateForm(false);
-      fetchTasks();
+      refreshTasks();
     } catch (error) {
       console.error('Failed to create task:', error);
       setErrorMessage('Fehler beim Erstellen: ' + error.message);
@@ -315,20 +290,19 @@ function Tasks() {
   };
 
   const handleComplete = async (taskId, currentStatus) => {
+    if (pendingChanges.current.has(taskId)) return;
+    pendingChanges.current.add(taskId);
     try {
-      setTasks(tasks.map(t => 
-        t.id === taskId ? { ...t, completed: !currentStatus } : t
+      setTasks(previous => previous.map(task =>
+        task.id === taskId ? { ...task, completed: !currentStatus } : task
       ));
-      
-      if (currentStatus) {
-        await tasksAPI.uncomplete(taskId);
-      } else {
-        await tasksAPI.complete(taskId);
-      }
-      await fetchTasks();
+      if (currentStatus) await tasksAPI.uncomplete(taskId);
+      else await tasksAPI.complete(taskId);
     } catch (error) {
-      console.error('Failed to toggle task:', error);
-      await fetchTasks();
+      setErrorMessage('Status konnte nicht geändert werden: ' + error.message);
+    } finally {
+      pendingChanges.current.delete(taskId);
+      refreshTasks();
     }
   };
 
@@ -342,19 +316,19 @@ function Tasks() {
     const taskId = taskToDelete.id;
     try {
       await tasksAPI.delete(taskId);
-      setTasks(tasks.filter(t => t.id !== taskId));
-      await fetchTasks();
+      setTasks(previous => previous.filter(task => task.id !== taskId));
+      refreshTasks();
     } catch (error) {
       console.error('Failed to delete task:', error);
       setErrorMessage('Fehler beim Löschen: ' + error.message);
-      await fetchTasks();
+      refreshTasks();
     } finally {
       setTaskToDelete(null);
     }
   };
 
   const handleEdit = (task) => {
-    const list = task.tags && task.tags.length > 0 ? task.tags[0] : 'Allgemein';
+    const list = taskList(task.tags);
     
     setEditingTask({
       ...task,
@@ -370,9 +344,7 @@ function Tasks() {
     if (!editingTask.title.trim()) return;
 
     try {
-      const tags = editingTask.list && !editingTask.tags.includes(editingTask.list) 
-        ? [...editingTask.tags.filter(t => !availableLists.includes(t)), editingTask.list] 
-        : editingTask.tags;
+      const tags = withList(editingTask.tags, editingTask.list);
 
       await tasksAPI.update(editingTask.id, {
         title: editingTask.title,
@@ -382,7 +354,7 @@ function Tasks() {
         tags
       });
       setEditingTask(null);
-      fetchTasks();
+      refreshTasks();
     } catch (error) {
       console.error('Failed to update task:', error);
       setErrorMessage('Fehler beim Aktualisieren: ' + error.message);
@@ -420,40 +392,8 @@ function Tasks() {
     }
   };
 
-  const getFilteredTasks = () => {
-    let filtered = [...tasks];
-
-    if (hideCompleted) {
-      filtered = filtered.filter(t => !t.completed);
-    }
-
-    const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const weekFromNow = new Date(today.getTime() + 7 * 24 * 60 * 60 * 1000);
-
-    if (filter === 'today') {
-      filtered = filtered.filter(t => {
-        if (!t.due_date) return false;
-        const dueDate = new Date(t.due_date);
-        return dueDate >= today && dueDate < new Date(today.getTime() + 24 * 60 * 60 * 1000);
-      });
-    } else if (filter === 'week') {
-      filtered = filtered.filter(t => {
-        if (!t.due_date) return false;
-        const dueDate = new Date(t.due_date);
-        return dueDate >= today && dueDate < weekFromNow;
-      });
-    } else if (filter === 'pending') {
-      filtered = filtered.filter(t => !t.completed);
-    } else if (filter === 'completed') {
-      filtered = filtered.filter(t => t.completed);
-    }
-
-    return filtered;
-  };
-
   const getSortedTasks = () => {
-    const filtered = getFilteredTasks();
+    const filtered = visibleTasks(tasks, filter, hideCompleted);
 
     return filtered.sort((a, b) => {
       if (sortBy === 'dueDate') {
@@ -465,9 +405,7 @@ function Tasks() {
         const priorityOrder = { high: 0, medium: 1, low: 2 };
         return priorityOrder[a.priority] - priorityOrder[b.priority];
       } else if (sortBy === 'list') {
-        const listA = a.tags && a.tags.length > 0 ? a.tags[0] : '';
-        const listB = b.tags && b.tags.length > 0 ? b.tags[0] : '';
-        return listA.localeCompare(listB);
+        return taskList(a.tags).localeCompare(taskList(b.tags), 'de');
       } else if (sortBy === 'created') {
         return new Date(b.created_at) - new Date(a.created_at);
       }
@@ -547,8 +485,8 @@ function Tasks() {
             <option value="all">Alle</option>
             <option value="pending">Offen</option>
             <option value="completed">Erledigt</option>
-            <option value="today">Heute fällig</option>
-            <option value="week">Diese Woche fällig</option>
+            <option value="today">Heute fällig oder überfällig</option>
+            <option value="week">Nächste 7 Tage oder überfällig</option>
           </select>
         </div>
 
@@ -566,7 +504,8 @@ function Tasks() {
           <label className="checkbox-label">
             <input 
               type="checkbox" 
-              checked={hideCompleted} 
+              disabled={filter !== 'all'}
+              checked={filter === 'all' ? hideCompleted : filter !== 'completed'}
               onChange={(e) => setHideCompleted(e.target.checked)}
             />
             <span>Erledigte ausblenden</span>
@@ -620,7 +559,7 @@ function Tasks() {
                     : setNewTask({ ...newTask, list: e.target.value })
                   }
                 >
-                  {availableLists.map(list => (
+                  {taskLists.map(list => (
                     <option key={list} value={list}>{list}</option>
                   ))}
                 </select>

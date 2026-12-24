@@ -19,26 +19,25 @@ function Login({ onLogin }) {
   const [loading, setLoading] = useState(false);
   const [guestModeEnabled, setGuestModeEnabled] = useState(false);
   
-  // Lade System Config beim Mount
   useEffect(() => {
-    const fetchConfig = async () => {
+    const controller = new AbortController();
+    const checkGuestMode = async () => {
       try {
-        const response = await fetch('/api/admin/config');
-        if (response.ok) {
-          const data = await response.json();
-          setGuestModeEnabled(data.guest_mode_enabled === true);
-        } else {
-          // Fallback: Wenn Config nicht geladen werden kann, erlaube Guest-Mode
+        const response = await fetch('/api/public/guest-mode', {
+          signal: controller.signal,
+          cache: 'no-store',
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!controller.signal.aborted && data?.guest_mode_enabled === true) {
           setGuestModeEnabled(true);
         }
       } catch (error) {
-        console.error('Error loading config:', error);
-        // Fallback: Bei Fehler erlaube Guest-Mode
-        setGuestModeEnabled(true);
+        if (!controller.signal.aborted) console.warn('Gaststatus nicht verfügbar', error);
       }
     };
-    
-    fetchConfig();
+    checkGuestMode();
+    return () => controller.abort();
   }, []);
 
   const handleSubmit = async (e) => {

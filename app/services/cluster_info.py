@@ -20,6 +20,20 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
+# Personal liara-v2 (OS #242, D4). Capabilities describe the entire cluster,
+# including other clients' tasks. Keep the status inventory unfiltered.
+CHAT_TASKS = (
+    "task:tool", "task:fast", "task:json", "task:code", "task:reason",
+    "task:translate", "task:judge", "task:private", "task:summarize",
+)
+
+
+def chat_tasks(info: dict) -> list[str]:
+    """Keep advertised order and use known defaults during an outage."""
+    offered = info.get("tasks") or []
+    return list(dict.fromkeys(t for t in offered if t in CHAT_TASKS)) or ["task:tool", "task:fast"]
+
+
 _OK_TTL = 60.0
 _FAIL_TTL = 15.0
 _lock = threading.Lock()

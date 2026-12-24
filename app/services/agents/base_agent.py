@@ -14,6 +14,10 @@ from typing import Dict, List, Any, Optional, Callable, Awaitable
 
 from services.ollama_capabilities import model_supports_tools
 from services.workspace_artifacts import save_artifact
+from services.cluster_info import cluster_configured
+from services.linep_provider import LinepEmptyResponseError, get_linep_provider
+from services.tool_dispatch import ToolDispatch
+from services.tool_run import PLAN, ToolRun
 
 logger = logging.getLogger(__name__)
 
@@ -146,17 +150,23 @@ class BaseAgent:
         thought = thought_match.group(1).strip() if thought_match else ""
 
         # Tool Call suchen
-        tool_match = re.search(r"<tool_call>\s*({.*?})\s*</tool_call>", text, re.DOTALL)
+        tool_match = re.fullmatch(
+            r"\s*(?:Gedanke:[^\n<]*\n\s*)?<tool_call>\s*({.*?})\s*</tool_call>\s*", text, re.DOTALL
+        )
         if tool_match:
             try:
                 call_json = json.loads(tool_match.group(1))
+                if (not isinstance(call_json.get("name"), str)
+                        or not isinstance(call_json.get("arguments", {}), dict)
+                        or call_json.keys() - {"name", "arguments"}):
+                    raise ValueError("Ungültiges Aufrufformat")
                 return {
                     "type": "tool_call",
                     "thought": thought,
                     "tool_name": call_json.get("name"),
                     "arguments": call_json.get("arguments", {})
                 }
-            except json.JSONDecodeError as e:
+            except (ValueError, RecursionError) as e:
                 return {
                     "type": "parse_error",
                     "thought": thought,
@@ -199,9 +209,18 @@ class BaseAgent:
 
     async def call_llm(self, messages: List[Dict[str, str]], tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
-        Sendet Chat-Nachrichten an Ollama asynchron via httpx. Gibt das komplette
-        message-Objekt zurück. Unterstützt saubere Task-Cancellation.
+        Liefert die vollständige Assistant-Nachricht über den Cluster-Adapter
+        oder, ohne Cluster-Konfiguration, den lokalen HTTP-Client.
+        Der blockierende Cluster-Aufruf läuft in einem Worker-Thread.
         """
+        if cluster_configured():
+            # Preserve roles/tool results and return the full assistant message.
+            # A cluster failure must not silently reroute the agent to local Ollama.
+            return await asyncio.to_thread(
+                get_linep_provider().chat_message_sync,
+                model=self.model, messages=messages, temperature=0.2, tools=tools,
+            )
+
         payload = {
             "model": self.model,
             "messages": messages,
@@ -253,7 +272,8 @@ class BaseAgent:
         session_id: Optional[int] = None,
         callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
         is_cancelled: Optional[Callable[[], Awaitable[bool]]] = None,
-        resume: bool = False
+        resume: bool = False,
+        resume_id: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Haupt-Ausführungsschleife (ReAct Loop).
@@ -265,25 +285,54 @@ class BaseAgent:
                 except Exception as e:
                     logger.warning(f"Callback Fehler: {e}")
 
-        # Fortsetzung eines an max_steps ausgelaufenen vorherigen Laufs -
-        # explizit angefordert (resume=True), nie automatisch anhand einer
-        # neuen Aufgabe geraten: sonst würde ein völlig unabhängiger neuer
-        # Task in derselben Session versehentlich mit altem Kontext
-        # vermischt. Siehe session_workspace.save_agent_context weiter
-        # unten (max_steps erreicht) für die Gegenseite.
-        if resume and user_id is not None and session_id is not None:
-            from services.session_workspace import load_agent_context
-            saved_ctx = await asyncio.to_thread(load_agent_context, user_id, session_id, self.name)
-            if saved_ctx.get("continuation_summary"):
-                resumed_task = (
-                    f"Fortsetzung einer zuvor pausierten Aufgabe (Schritt-Budget war aufgebraucht).\n\n"
-                    f"Ursprüngliche Aufgabe:\n{saved_ctx.get('pending_task', task)}\n\n"
-                    f"Bisheriger Stand (Zusammenfassung des letzten Laufs):\n{saved_ctx['continuation_summary']}\n\n"
-                    f"Mache von hier aus weiter, ohne bereits Erledigtes zu wiederholen."
-                )
-                if task.strip():
-                    resumed_task += f"\n\nZusätzlicher Hinweis vom Nutzer:\n{task}"
-                task = resumed_task
+        original_task = task
+        saved_ctx = {}
+        if resume:
+            if user_id is not None and session_id is not None:
+                from services.session_workspace import load_agent_context
+                saved_ctx = await asyncio.to_thread(load_agent_context, user_id, session_id, self.name)
+            if not saved_ctx.get("continuation_summary") or (resume_id and saved_ctx.get("id") != resume_id):
+                error = "Kein passender Zwischenstand vorhanden. Bitte die Aufgabe prüfen."
+                await emit("error", {"error": error})
+                return {"success": False, "error": error, "steps": 0, "history": []}
+            original_task = saved_ctx.get("pending_task", task)
+            extra = task if task.strip() and task != original_task else ""
+            task = (
+                f"Fortsetzung einer pausierten Aufgabe.\nUrsprüngliche Aufgabe: {original_task}\n"
+                f"Bisheriger Stand: {saved_ctx['continuation_summary']}\n"
+                "Prüfe offene Punkte. Wiederhole keine bereits ausgeführten Aktionen. "
+                "Bei unklarem Ausgang erst lesend prüfen oder nachfragen."
+            )
+            if extra:
+                task += f"\nZusätzlicher Hinweis vom Nutzer: {extra}"
+                original_task += "\n" + extra
+
+        run = ToolRun(saved_ctx.get("writes", []), original_task)
+        stalled = False
+        run.receipts.extend(saved_ctx.get("receipts", []))
+
+        async def checkpoint(summary):
+            if user_id is None or session_id is None or not summary:
+                return None
+            from services.session_workspace import save_agent_context
+            stamp = datetime.now(timezone.utc).isoformat()
+            try:
+                await asyncio.to_thread(save_agent_context, user_id, session_id, self.name, {
+                    "pending_task": original_task, "continuation_summary": summary,
+                    "steps_used": step, "updated_at": stamp, "id": stamp,
+                    "writes": sorted(run.writes | run.commands), "receipts": run.receipts[-40:],
+                })
+            except OSError:
+                logger.warning("Agent checkpoint could not be saved", exc_info=True)
+                return None
+            return stamp
+
+        async def cancelled():
+            summary = "Gestoppt. " + (", ".join(run.receipts[-40:]) or "Noch kein Werkzeug ausgeführt.")
+            token = await checkpoint(summary)
+            await emit("cancelled", {"step": step, "summary": summary, "resume_id": token})
+            return {"success": False, "error": "Task durch Benutzer abgebrochen",
+                    "steps": step, "history": history_log, "cancelled": True}
 
         # Prefer Ollama's native tool-calling for models that support it
         # (checked once via /api/show, see ollama_capabilities.py) - a
@@ -293,10 +342,16 @@ class BaseAgent:
         # all, which the text parser below has no choice but to treat as a
         # final answer - confirmed live with gpt-oss:120b-cloud). Models
         # without native tool support keep the existing text convention.
-        use_native_tools = bool(self.tools) and await model_supports_tools(self.model)
+        # Cluster tool requests use the native tool contract; local /api/show
+        # cannot describe a task whose model is selected remotely by linepd.
+        use_native_tools = bool(self.tools) and (
+            cluster_configured() or await model_supports_tools(self.model)
+        )
         native_tools_schema = self._build_native_tools_schema() if use_native_tools else None
 
         full_system = self.system_prompt if use_native_tools else f"{self.system_prompt}\n\n{self._build_tools_prompt()}"
+        if self.tools:
+            full_system += "\n\n" + PLAN
         messages = [
             {"role": "system", "content": full_system},
             {"role": "user", "content": f"Aufgabe:\n{task}"}
@@ -307,6 +362,8 @@ class BaseAgent:
         step = 0
         history_log = []
 
+        dispatch = ToolDispatch()
+        offered = frozenset(self.tools)
         while step < self.max_steps:
             step += 1
 
@@ -315,14 +372,7 @@ class BaseAgent:
             # different gunicorn worker than the one running this loop, so
             # there's no local asyncio.Task handle to just .cancel().
             if is_cancelled and await is_cancelled():
-                await emit("cancelled", {"step": step})
-                return {
-                    "success": False,
-                    "error": "Task durch Benutzer abgebrochen",
-                    "steps": step,
-                    "history": history_log,
-                    "cancelled": True
-                }
+                return await cancelled()
 
             await emit("step_start", {"step": step})
 
@@ -343,7 +393,15 @@ class BaseAgent:
 
             # LLM anfragen
             try:
-                message = await self.call_llm(messages, tools=native_tools_schema)
+                try:
+                    message = await self.call_llm(messages, tools=native_tools_schema)
+                except LinepEmptyResponseError:
+                    pending = run.recover_empty(native_tools_schema, messages) if step < self.max_steps else None
+                    if not pending:
+                        raise
+                    native_tools_schema = pending
+                    continue
+                native_tool_calls = dispatch.prepare(message.get("tool_calls"), native_tools_schema)
             except Exception as e:
                 await emit("error", {"error": str(e), "step": step})
                 return {
@@ -355,7 +413,6 @@ class BaseAgent:
 
             if use_native_tools:
                 content = (message.get("content") or "").strip()
-                native_tool_calls = message.get("tool_calls") or []
 
                 if content:
                     await emit("thought", {"thought": content, "step": step})
@@ -364,38 +421,32 @@ class BaseAgent:
                     history_log.append({"type": "tool_call", "step": step, "tool_calls": native_tool_calls})
                     messages.append({"role": "assistant", "content": content, "tool_calls": native_tool_calls})
 
-                    # Ollama can return more than one tool call in a single
-                    # turn - execute all of them before the next LLM call,
-                    # same as chat_streaming.py's native-tool loop.
-                    for tc in native_tool_calls:
+                    previous_count = run.executions
+                    for group in run.groups(native_tool_calls):
                         if is_cancelled and await is_cancelled():
-                            await emit("cancelled", {"step": step})
-                            return {
-                                "success": False,
-                                "error": "Task durch Benutzer abgebrochen",
-                                "steps": step,
-                                "history": history_log,
-                                "cancelled": True
-                            }
-
-                        fn = tc.get("function", {})
-                        t_name = fn.get("name")
-                        t_args = fn.get("arguments") or {}
-
-                        await emit("tool_call", {"tool": t_name, "arguments": t_args, "step": step})
-                        observation = await self.execute_tool(t_name, t_args)
-                        await emit("tool_result", {"tool": t_name, "result": observation, "step": step})
-
-                        obs_str = json.dumps(observation, ensure_ascii=False) if not isinstance(observation, str) else observation
-                        tool_message = {"role": "tool", "content": obs_str}
-                        if tc.get("id"):
-                            tool_message["tool_call_id"] = tc["id"]
-                        messages.append(tool_message)
-
+                            return await cancelled()
+                        for op in group:
+                            if not op.skipped:
+                                await emit("tool_call", {"tool": op.name, "arguments": op.args, "step": step})
+                        await run.execute(group, self.execute_tool)
+                        for op in group:
+                            await emit("tool_result", {"tool": op.name, "result": op.result,
+                                                       "step": step, "reused": op.reused})
+                            value = op.result if isinstance(op.result, str) else json.dumps(op.result, ensure_ascii=False)
+                            tool_message = {"role": "tool", "content": value}
+                            if op.call.get("id"):
+                                tool_message["tool_call_id"] = op.call["id"]
+                            messages.append(tool_message)
+                    if run.executions == previous_count:
+                        native_tools_schema = run.remaining_reads(native_tools_schema)
+                        if not native_tools_schema:
+                            messages.append({"role": "user", "content": "Schließe mit den vorliegenden Ergebnissen ab. Kennzeichne ungeprüfte Quellen."})
                     continue
 
                 # No tool call this turn - the model's content is its answer.
                 history_log.append({"type": "final_answer", "step": step, "answer": content})
+                if is_cancelled and await is_cancelled():
+                    return await cancelled()
                 answer_file = await self._save_answer_artifact(task, content, user_id, session_id)
                 await self._clear_continuation(user_id, session_id)
                 await emit("done", {"answer": content, "answer_file": answer_file, "steps": step})
@@ -410,6 +461,8 @@ class BaseAgent:
             # --- Prompt-based <tool_call>/<final_answer> convention (models without native tool support) ---
             raw_response = message.get("content", "")
             parsed = self._parse_llm_response(raw_response)
+            if parsed["type"] == "tool_call" and parsed["tool_name"] not in offered:
+                parsed = {"type": "parse_error", "error": "Werkzeug für diesen Agenten nicht angeboten."}
             parsed["step"] = step
             history_log.append(parsed)
 
@@ -418,6 +471,8 @@ class BaseAgent:
 
             # Wenn Final Answer erreicht
             if parsed["type"] == "final_answer":
+                if is_cancelled and await is_cancelled():
+                    return await cancelled()
                 answer_file = await self._save_answer_artifact(task, parsed["answer"], user_id, session_id)
                 await self._clear_continuation(user_id, session_id)
                 await emit("done", {"answer": parsed["answer"], "answer_file": answer_file, "steps": step})
@@ -431,23 +486,16 @@ class BaseAgent:
 
             # Wenn Tool Call
             if parsed["type"] == "tool_call":
-                if is_cancelled and await is_cancelled():
-                    await emit("cancelled", {"step": step})
-                    return {
-                        "success": False,
-                        "error": "Task durch Benutzer abgebrochen",
-                        "steps": step,
-                        "history": history_log,
-                        "cancelled": True
-                    }
-
-                t_name = parsed["tool_name"]
-                t_args = parsed["arguments"]
-
+                t_name, t_args = parsed["tool_name"], parsed["arguments"]
+                group = next(run.groups([{"function": {"name": t_name, "arguments": t_args}}]))
+                if group[0].skipped:
+                    stalled = True
+                    break
                 await emit("tool_call", {"tool": t_name, "arguments": t_args, "step": step})
-
-                # Tool ausführen
-                observation = await self.execute_tool(t_name, t_args)
+                if is_cancelled and await is_cancelled():
+                    return await cancelled()
+                await run.execute(group, self.execute_tool)
+                observation = group[0].result
 
                 await emit("tool_result", {"tool": t_name, "result": observation, "step": step})
 
@@ -469,13 +517,17 @@ class BaseAgent:
         # Prinzip wie bei IDE-Agenten (Cursor, Copilot Agent Mode, Claude Code
         # selbst): ein Wrap-up statt eines stillen Abbruchs, dessen Ergebnis
         # für den nächsten Lauf (resume=True) persistiert wird.
+        if is_cancelled and await is_cancelled():
+            return await cancelled()
         timeout_msg = f"Maximale Schrittanzahl ({self.max_steps}) erreicht, bevor die Aufgabe abgeschlossen werden konnte."
+        if stalled:
+            timeout_msg = "Wiederholter Werkzeugaufruf ohne Fortschritt. Aufgabe pausiert."
         continuation_summary = None
         try:
             wrapup_messages = messages + [{
                 "role": "user",
                 "content": (
-                    "STOPP - das Schritt-Budget ist aufgebraucht. Antworte NUR mit "
+                    f"{timeout_msg} Antworte NUR mit "
                     "einer kompakten Zusammenfassung (max. 8 Sätze) des bisherigen "
                     "Stands: was wurde bereits erledigt/geändert, und was ist noch "
                     "offen? Keine Tool-Aufrufe, keine Tags - nur Klartext."
@@ -486,16 +538,12 @@ class BaseAgent:
         except Exception as e:
             logger.warning(f"Wrap-up-Zusammenfassung für {self.name} fehlgeschlagen: {e}")
 
-        if continuation_summary and user_id is not None and session_id is not None:
-            from services.session_workspace import save_agent_context
-            await asyncio.to_thread(save_agent_context, user_id, session_id, self.name, {
-                "pending_task": task,
-                "continuation_summary": continuation_summary,
-                "steps_used": step,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            })
-
-        await emit("paused", {"message": timeout_msg, "summary": continuation_summary, "steps": step})
+        if is_cancelled and await is_cancelled():
+            return await cancelled()
+        continuation_summary = continuation_summary or ", ".join(run.receipts[-40:]) or timeout_msg
+        token = await checkpoint(continuation_summary)
+        await emit("paused", {"message": timeout_msg, "summary": continuation_summary,
+                              "steps": step, "resume_id": token})
         return {
             "success": False,
             "paused": True,

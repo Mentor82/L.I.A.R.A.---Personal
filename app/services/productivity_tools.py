@@ -10,6 +10,8 @@ from typing import Dict, Any, Optional, List
 from datetime import datetime
 
 from core.database import SessionLocal
+from api.schemas.note_schemas import note_text
+from api.models.note_filters import has_note_tag
 from api.models.base_models import Note, CalendarEvent, Task
 
 try:
@@ -77,7 +79,7 @@ def register_productivity_tools(registry) -> None:
             ToolParameter(name="title", type="string", description="Titel der Aufgabe", required=True),
             ToolParameter(name="description", type="string", description="Beschreibung (optional)", required=False),
             ToolParameter(name="priority", type="string", description="Priorität (low, medium, high)", required=False, default="medium", enum=["low", "medium", "high"]),
-            ToolParameter(name="due_date", type="string", description="Fälligkeitsdatum", required=False),
+            ToolParameter(name="due_date", type="string", description="Fälligkeitsdatum als YYYY-MM-DD oder mit Uhrzeit als YYYY-MM-DDTHH:MM", required=False),
             ToolParameter(name="tags", type="array", description="Tags (optional)", required=False)
         ],
         function=_stub_fn,
@@ -247,6 +249,8 @@ def _execute_create_note(
     content = (params.get("content") or "").strip()
     if not title:
         return {"error": "Titel der Notiz darf nicht leer sein"}
+    if not note_text(content):
+        return {"error": "Inhalt der Notiz darf nicht leer sein"}
     category = params.get("category")
     tags = params.get("tags") or []
     parent_id = params.get("parent_id")
@@ -306,7 +310,7 @@ def _execute_list_notes(user_id: int, params: Dict[str, Any], session_factory) -
         if category:
             query = query.filter(Note.category == category)
         if tag:
-            query = query.filter(Note.tags.contains([tag]))
+            query = query.filter(has_note_tag(db, tag))
         if search:
             search_term = f"%{search}%"
             query = query.filter((Note.title.ilike(search_term)) | (Note.content.ilike(search_term)))
@@ -316,13 +320,14 @@ def _execute_list_notes(user_id: int, params: Dict[str, Any], session_factory) -
             {
                 "id": n.id,
                 "title": n.title,
-                "content": n.content[:200] + "..." if len(n.content) > 200 else n.content,
+                "content": preview[:200] + "..." if len(preview) > 200 else preview,
                 "category": n.category,
                 "tags": n.tags,
                 "is_pinned": n.is_pinned,
                 "created_at": n.created_at.isoformat() if n.created_at else None
             }
             for n in notes
+            for preview in [note_text(n.content)]
         ]
 
     return {
@@ -336,24 +341,23 @@ def _execute_create_task(user_id: int, params: Dict[str, Any], session_factory) 
     title = (params.get("title") or "").strip()
     if not title:
         return {"error": "Titel der Aufgabe darf nicht leer sein"}
+    if len(title) > 255:
+        return {"error": "Der Aufgabentitel darf höchstens 255 Zeichen lang sein."}
     description = params.get("description")
     priority = params.get("priority", "medium")
     if priority not in ("low", "medium", "high"):
         priority = "medium"
     due_date_str = params.get("due_date")
     due_date = None
-    if due_date_str:
-        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-            try:
-                due_date = datetime.strptime(due_date_str.split(".")[0].replace("Z", ""), fmt)
-                break
-            except ValueError:
-                pass
-        if due_date is None:
-            try:
-                due_date = datetime.fromisoformat(due_date_str.replace("Z", "+00:00"))
-            except Exception:
-                pass
+    if due_date_str is not None and due_date_str != "":
+        try:
+            due_date = datetime.fromisoformat(due_date_str)
+            if len(due_date_str) == 10:
+                due_date = due_date.replace(hour=23, minute=59)
+            if due_date.tzinfo is not None:
+                due_date = due_date.astimezone().replace(tzinfo=None)
+        except (ValueError, TypeError, OverflowError):
+            return {"error": "Ungültige Fälligkeit. Bitte YYYY-MM-DD oder YYYY-MM-DDTHH:MM verwenden."}
     tags = params.get("tags") or []
 
     with session_factory() as db:

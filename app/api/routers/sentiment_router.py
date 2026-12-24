@@ -7,8 +7,8 @@ Version: 1.0
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from typing import Optional
 
+from liara_engine.memory.mood_system import MoodSystem
 from liara_engine.nlp.sentiment_analyzer import (
     get_sentiment_analyzer,
     SentimentCategory
@@ -26,7 +26,12 @@ class SentimentAnalyzeRequest(BaseModel):
 
 class SentimentBatchRequest(BaseModel):
     """Request für Batch-Analyse mehrerer Texte."""
-    texts: list[str] = Field(..., max_items=10)
+    texts: list[str] = Field(..., max_length=10)
+
+
+def _response_plan(message: str):
+    kind = MoodSystem.detect_interaction_type(message)
+    return MoodSystem.response_snapshot({"mood": "neutral"}, kind)
 
 
 @router.post("/analyze")
@@ -56,8 +61,9 @@ def analyze_sentiment(request: SentimentAnalyzeRequest):
     
     # Füge optionale Mood-Empfehlung hinzu
     if request.include_mood_recommendation:
-        result['recommended_mood'] = analyzer.get_recommended_mood(result)
-        result['response_modifier'] = analyzer.get_response_modifier(result)
+        plan = _response_plan(request.text)
+        result['recommended_mood'] = plan["mood"]
+        result['response_modifier'] = plan["modifier"]
     
     return result
 
@@ -95,24 +101,10 @@ def analyze_batch(request: SentimentBatchRequest):
     }
 
 
-@router.get("/history")
+@router.get("/history", deprecated=True)
 def get_history(limit: int = 10):
-    """
-    📜 Hole Sentiment-History.
-    
-    Args:
-        limit: Max Anzahl Einträge (default: 10, max: 20)
-        
-    Returns:
-        Liste von vergangenen Sentiment-Analysen
-    """
-    analyzer = get_sentiment_analyzer()
-    limit = min(limit, 20)
-    
-    return {
-        'history': analyzer.get_sentiment_history(limit=limit),
-        'total_analyzed': len(analyzer.sentiment_history)
-    }
+    """Drafts are never retained. Authenticated mood history lives at /mood/history."""
+    return {"history": [], "total_analyzed": 0}
 
 
 @router.get("/categories")
@@ -160,12 +152,11 @@ def get_mood_recommendation(request: SentimentAnalyzeRequest):
     sentiment = analyzer.analyze_sentiment(request.text)
     
     # Empfehle Mood
-    recommended_mood = analyzer.get_recommended_mood(sentiment)
-    response_modifier = analyzer.get_response_modifier(sentiment)
+    plan = _response_plan(request.text)
     
     return {
         'sentiment': sentiment,
-        'recommended_mood': recommended_mood,
-        'response_modifier': response_modifier,
+        'recommended_mood': plan['mood'],
+        'response_modifier': plan['modifier'],
         'usage_hint': 'Füge response_modifier zum System-Prompt hinzu für emotionale Anpassung'
     }

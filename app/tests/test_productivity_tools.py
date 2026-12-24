@@ -122,7 +122,7 @@ class TestProductivityToolsAndAgent(unittest.IsolatedAsyncioTestCase):
         # Test listing notes
         list_call = ToolCall(
             tool_name="list_notes",
-            parameters={"category": "Entwicklung"},
+            parameters={"category": "Entwicklung", "tag": "#Wichtig"},
             raw_text='<tool_call>{"tool": "list_notes"}</tool_call>'
         )
         list_res = await self.executor.execute(list_call, user_id=self.user_id)

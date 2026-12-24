@@ -90,6 +90,12 @@ def get_task(task_id: str) -> Optional[Dict[str, Any]]:
     if not data or "task_id" not in data:
         return None
 
+    # A late cancellation must never overwrite a terminal worker status.
+    cancel_requested = data.get("cancel_requested") in ("1", "true", "True", True)
+    status = data.get("status", "pending")
+    if cancel_requested and status in ("pending", "running"):
+        status = "cancelling"
+
     session_id_str = data.get("session_id", "")
     session_id = int(session_id_str) if session_id_str else None
 
@@ -104,7 +110,7 @@ def get_task(task_id: str) -> Optional[Dict[str, Any]]:
     return {
         "task_id": data.get("task_id", task_id),
         "agent_id": data.get("agent_id", ""),
-        "status": data.get("status", "pending"),
+        "status": status,
         "task": data.get("task", ""),
         "current_step": int(data.get("current_step", 0)),
         "user_id": int(data.get("user_id", 0)),
@@ -113,7 +119,7 @@ def get_task(task_id: str) -> Optional[Dict[str, Any]]:
         "finished_at": data.get("finished_at") or None,
         "result": result_val,
         "error": data.get("error") or None,
-        "cancel_requested": data.get("cancel_requested") in ("1", "true", "True", True),
+        "cancel_requested": cancel_requested,
     }
 
 

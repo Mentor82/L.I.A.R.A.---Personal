@@ -28,6 +28,11 @@ jobs:
         pip install -r app/requirements.txt
         pip install pytest pytest-cov pytest-asyncio anyio
 
+    - name: Check Mood26 offline regressions
+      env:
+        DATABASE_URL: sqlite:///test-local-chat.db
+      run: python -m pytest -q app/tests/mood26
+
     - name: Run architecture guardrails
       run: |
         python scripts/check_architecture.py

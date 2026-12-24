@@ -1,7 +1,9 @@
 """Chat Router - API Endpoints für Liara Konversation."""
 from fastapi import APIRouter, HTTPException, Depends, status, UploadFile, File, Form
+from uuid import UUID
 from pydantic import BaseModel
 from typing import Optional, List, Dict
+import asyncio
 import base64
 import subprocess
 import json
@@ -14,7 +16,23 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 from liara_engine.memory.mood_system import MoodSystem
+from liara_engine.nlp.reply_review import reply_review
+from liara_engine.nlp.task_continuation import continuation, is_text_resume
+from services.linep_provider import LinepOutputLimitError
+from services.recall_shadow import observe as observe_recall
+from services.clef_chat_shadow import observe_message
+from services.chat_model_info import (
+    estimate_ram_needed,
+    recommended_for_system,
+    get_use_case,
+    get_speed,
+    get_quality,
+    get_tags,
+    supports_gpu,
+)
 from core.gpu_detection import get_gpu_detector
+from liara_engine.actions.local_reply import local_reply
+from liara_engine.nlp.teasing import HISTORY_LIMIT
 from liara_engine.actions.intent_detector import get_intent_detector
 from liara_engine.actions.action_executor import ActionExecutor
 from liara_engine.actions.health_check import check_system_health, HEALTH_CHECK_KEYWORDS
@@ -22,16 +40,28 @@ from core.database import get_db_context, get_db
 from core.dependencies import require_active_user
 from api.models.base_models import User
 from services.config_service import get_config_service
-from services.tool_registry import get_tool_registry
+from services.tool_registry import CHAT_DELEGATION_EXCLUDED_TOOLS, get_tool_registry
 from services.tool_parser import get_tool_parser
 from services.tool_executor import get_tool_executor
 from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
-from services.prompt_builder import build_temporal_context, build_personality_and_instructions_block, build_diagram_instructions, build_safety_dimensioning_instructions, build_no_fabrication_instructions, build_consent_required_instructions
+from services.clock_request import temporal_prompt
+from services.meeting_clarification import meeting_reply, needs_meeting_clarification
+from services.answer_quality import AnswerQuality
+from services.chat_tool_reply import format_tool_result, safe_reply
+from services.chat_reads import SUMMARY, read_context, read_plan
+from services.prompt_builder import (
+    build_personality_and_instructions_block, build_diagram_instructions,
+    build_safety_dimensioning_instructions, build_no_fabrication_instructions,
+    build_multipart_instructions, build_consent_required_instructions, build_request_scope_instructions,
+)
 from services.chat_persistence import persist_chat_turn
+from services.chat_stream.generator_helpers import OUTPUT_LIMIT_MESSAGE
+from services.chat_stream.lock_guard import reserve_chat_turn
+from services.chat_stream.persistence_stage import DuplicateTurn, persist_local_turn
 from services.hailo_rpi5_client import get_rpi5_client, RPi5Status
 from services.accelerators import hailo_enabled
-from services.cluster_info import cluster_configured
+from services.cluster_info import CHAT_TASKS, cluster_configured
 
 # === Hailo-8L Backend Router Integration ===
 from services.backend_router import get_backend_router, BackendRouter, BackendType
@@ -123,51 +153,28 @@ Freundlich, wissbegierig und hilfsbereit – ich wachse mit jedem Gespräch.
 Ich unterstütze dich gerne bei deinen Aufgaben und Fragen!"""
 
 
-def _detect_image_generation_request(message: str) -> bool:
-    """
-    Prüft ob User ein Bild generieren möchte.
-    
-    Keywords: bild, erstell, generier, mal, zeichne, zeig mir
-    """
-    message_lower = message.lower()
-    
-    image_keywords = [
-        "bild", "erstell", "generier", "mal mir", "zeichne", 
-        "zeig mir", "mach mir", "picture", "image", "draw",
-        "paint", "visualisier"
-    ]
-    
-    # Muss mindestens ein Keyword enthalten
-    return any(keyword in message_lower for keyword in image_keywords)
-
-
-async def _execute_tool_call_if_needed(response_text: str, user_id: int) -> tuple[str, Optional[Dict]]:
+async def _execute_tool_call_if_needed(
+    response_text: str, user_id: int, user_message: str, offered: frozenset[str], custom_instructions=None
+) -> tuple[str, Optional[Dict]]:
     """
     Prüft ob Response einen Tool-Call enthält und führt ihn aus.
 
     Returns:
         (updated_response, tool_result)
     """
-    tool_parser = get_tool_parser()
-
-    # Prüfe auf Tool-Call
-    if not tool_parser.contains_tool_call(response_text):
-        return response_text, None
-
-    # Extrahiere Tool-Call
-    tool_call = tool_parser.extract_tool_call(response_text)
+    tool_call = get_tool_parser().extract_tool_call(response_text)
     if not tool_call:
         return response_text, None
+    if tool_call.tool_name not in offered:
+        return "", {"success": False, "error": "Werkzeug für diese Anfrage nicht angeboten."}
 
     # Führe Tool aus - ToolExecutor verwaltet seine eigenen, kurzlebigen
     # DB-Sessions selbst (issue #13 item 6), braucht keine von hier.
     tool_executor = get_tool_executor()
-    tool_result = await tool_executor.execute(tool_call, user_id)
+    tool_result = await tool_executor.execute(tool_call, user_id, user_message=user_message,
+                                              custom_instructions=custom_instructions)
     
-    # Entferne Tool-Call aus Response
-    cleaned_response = tool_parser.remove_tool_calls(response_text)
-    
-    return cleaned_response, tool_result
+    return "", tool_result
 
 
 def _get_tool_aware_system_prompt() -> str:
@@ -175,7 +182,7 @@ def _get_tool_aware_system_prompt() -> str:
     Erstellt Tool-aware System-Prompt mit Tool-Definitionen
     """
     registry = get_tool_registry()
-    tool_descriptions = registry.get_tool_descriptions_for_llm()
+    tool_descriptions = registry.get_tool_descriptions_for_llm(exclude=CHAT_DELEGATION_EXCLUDED_TOOLS)
     
     return f"""
 {tool_descriptions}
@@ -184,190 +191,13 @@ WICHTIG:
 - Nutze Tools NUR wenn du aktuelle/externe Daten brauchst
 - Bei Wetter, Standort, Web-Suche → Tool verwenden
 - Bei allgemeinen Fragen → OHNE Tool antworten
-- Wenn Tool verwendet: Antworte ERST mit <tool_call>, dann warte auf Result
+- Genau ein <tool_call> pro Antwort, ohne Begleittext. Nutze nur angebotene Tools.
+- Für weitere Teilfragen ohne Daten frage nach. Erfinde keine Gedächtnissuche.
 - Nach Tool-Result: Beantworte die Frage mit den erhaltenen Daten
 
 {build_consent_required_instructions()}
 """
 
-
-def _format_tool_result_for_llm(tool_result: Dict) -> str:
-    """
-    Formatiert Tool-Result für LLM-Konsum
-    """
-    if not tool_result.get("success"):
-        return f"Tool-Fehler: {tool_result.get('error', 'Unbekannter Fehler')}"
-    
-    result_data = tool_result.get("result", {})
-    tool_name = tool_result.get("tool", "unknown")
-    
-    # Formatierung basierend auf Tool-Typ
-    if tool_name == "web_search":
-        summary = result_data.get("summary", "")
-        return f"Web-Suche Ergebnis:\n{summary}"
-    
-    elif tool_name == "get_weather":
-        temp = result_data.get("temperature", "?")
-        condition = result_data.get("condition", "unbekannt")
-        city = result_data.get("city", "")
-        return f"Wetter in {city}: {temp}°C, {condition}"
-    
-    elif tool_name == "detect_location":
-        city = result_data.get("city", "")
-        country = result_data.get("country", "")
-        return f"Standort: {city}, {country}"
-    
-    elif tool_name == "get_current_time":
-        formatted = result_data.get("formatted", "")
-        return f"Aktuelle Zeit: {formatted}"
-    
-    # Fallback: JSON dump
-    import json
-    return json.dumps(result_data, ensure_ascii=False, indent=2)
-
-
-def estimate_ram_needed(model_name):
-    """
-    Grobe RAM-Bedarfsschätzung basierend auf Modellgrößen.
-    """
-    name_lower = model_name.lower()
-    
-    # Spezifische Modelle
-    if "gpt-oss:20b" in name_lower:
-        return "14 GB"
-    if "gemma2:9b" in name_lower:
-        return "10 GB"
-    if "phi3:mini" in name_lower:
-        return "4 GB"
-    if "phi3:medium" in name_lower:
-        return "8 GB"
-    
-    # Generische Erkennung
-    mapping = {
-        "1b": "2-3 GB",
-        "3b": "4-5 GB",
-        "7b": "8 GB",
-        "8b": "10 GB",
-        "9b": "10 GB",
-        "20b": "14 GB"
-    }
-    for key, val in mapping.items():
-        if key in name_lower:
-            return val
-    return "Unbekannt"
-
-
-def recommended_for_system(size_gb):
-    """
-    Erkennt automatisch, ob ein Modell für die VM geeignet ist.
-    """
-    total_ram_gb = psutil.virtual_memory().total / (1024**3)
-    safe_limit = total_ram_gb * 0.70  # max 70% RAM nutzen
-
-    try:
-        model_size = float(size_gb.replace("GB", "").strip())
-        return model_size < safe_limit
-    except:
-        return False
-
-
-def get_use_case(model_name):
-    """Bestimme Use-Case basierend auf Modell-Namen."""
-    name_lower = model_name.lower()
-    
-    if "1b" in name_lower:
-        return "Schnelle Intent-Erkennung"
-    elif "phi3" in name_lower or "gpt-oss" in name_lower:
-        return "Code-Generierung"
-    elif "deepseek" in name_lower:
-        return "Logisches Denken & Reasoning"
-    elif "qwen" in name_lower:
-        return "Multi-Language Support"
-    elif "mistral" in name_lower:
-        return "Hochwertige Texte"
-    elif "gemma" in name_lower:
-        return "Google Premium Qualität"
-    elif "llama3.2:3b" in name_lower:
-        return "Standard Konversation"
-    elif "llama3.1" in name_lower:
-        return "Beste Balance"
-    else:
-        return "Allgemeiner Chat"
-
-
-def get_speed(model_name):
-    """Bestimme Speed-Rating."""
-    name_lower = model_name.lower()
-    
-    if "1b" in name_lower or "3b" in name_lower or "phi3:mini" in name_lower:
-        return "⚡⚡⚡"
-    elif "gpt-oss:20b" in name_lower:
-        return "🐌"
-    else:
-        return "⚡"
-
-
-def get_quality(model_name):
-    """Quality-Rating basierend auf Modell-Typ."""
-    name_lower = model_name.lower()
-    
-    # Premium Tier
-    if "gpt-oss:20b" in name_lower or "deepseek-r1" in name_lower:
-        return "⭐⭐⭐⭐⭐"
-    # High Quality
-    elif "gemma2:9b" in name_lower or "llama3.1:8b" in name_lower or "qwen2.5:7b" in name_lower:
-        return "⭐⭐⭐⭐"
-    # Good Quality
-    elif "mistral:7b" in name_lower or "phi3:mini" in name_lower or "llama3.2:3b" in name_lower:
-        return "⭐⭐⭐"
-    # Fast but basic
-    elif "1b" in name_lower:
-        return "⭐⭐"
-    else:
-        return "⭐⭐⭐"
-
-
-def get_tags(model_name):
-    """Model Tags für Kategorisierung."""
-    name_lower = model_name.lower()
-    tags = []
-    
-    # Größen-Tags
-    if "1b" in name_lower:
-        tags.extend(["tiny", "fast"])
-    elif "3b" in name_lower:
-        tags.extend(["small", "efficient"])
-    elif "7b" in name_lower or "8b" in name_lower or "9b" in name_lower:
-        tags.extend(["medium", "balanced"])
-    elif "20b" in name_lower:
-        tags.extend(["large", "premium"])
-    
-    # Spezial-Tags
-    if "deepseek-r1" in name_lower:
-        tags.append("reasoning")
-    if "phi3" in name_lower or "gpt-oss" in name_lower:
-        tags.append("coding")
-    if "qwen" in name_lower:
-        tags.append("multilingual")
-    if "gemma" in name_lower:
-        tags.append("google")
-    if "llama" in name_lower:
-        tags.append("meta")
-    if "mistral" in name_lower:
-        tags.append("french-ai")
-    
-    return tags
-
-
-def supports_gpu(model_name):
-    """Check ob Modell GPU-fähig ist und GPU verfügbar"""
-    gpu_detector = get_gpu_detector()
-    
-    if not gpu_detector.is_available():
-        return False
-    
-    # Alle Ollama-Modelle können theoretisch GPU nutzen
-    return True
 
 
 @router.get("/models")
@@ -376,6 +206,18 @@ def get_models(current_user: User = Depends(require_active_user)):
     Gibt dynamische Modell-Liste zurück mit GPU-Info.
     Nutzt fallback auf static models.json, wenn Ollama offline ist.
     """
+    # Personal's cluster identity permits tasks only, including during outages.
+    from services.cluster_info import chat_tasks, cluster_configured, get_cluster_info
+    if cluster_configured():
+        cluster = get_cluster_info() or {}
+        tasks = chat_tasks(cluster)
+        return {
+            "source": "cluster-tasks" if cluster.get("available") else "cluster-task-fallback",
+            "models": [{"name": t, "recommended": t == "task:tool",
+                        "tags": ["cluster", "task"], "speed": "Cluster"} for t in tasks],
+            "total_models": len(tasks),
+        }
+
     dynamic = parse_ollama_list()
     gpu_detector = get_gpu_detector()
     gpu_available = gpu_detector.is_available()
@@ -577,7 +419,7 @@ Sei warmherzig, wissenschaftlich neugierig, aber nicht ausschweifend."""
         # Vereinfachter Call ohne Mood/Intent
         response_text = ask_liara(
             message=message,
-            context=guest_system_prompt,
+            custom_system_prompt=guest_system_prompt,
             model_type=ModelType.INTENT  # Kleinstes 1b Modell für schnelle Guest-Antworten
         )
         
@@ -611,6 +453,7 @@ class ChatRequest(BaseModel):
     # of relying on the client to post the assistant reply back afterward -
     # the client can no longer choose what gets stored as "assistant".
     session_id: Optional[int] = None
+    turn_id: Optional[UUID] = None
 
 
 class ChatResponse(BaseModel):
@@ -635,15 +478,15 @@ async def chat_with_liara(
     current_user: User = Depends(require_active_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Chat mit Liara über Ollama mit Intent Detection und Personalisierung
-    """
-    # issue #13: captured before `db` potentially gets shadowed by the
-    # `with get_db_context() as db:` block further down (intent-action
-    # execution) - that block closes its own session on exit but leaves
-    # the name `db` bound to it for the rest of this function, so anything
-    # persisted afterward must use this captured reference, never `db`
-    # directly, to avoid touching an already-closed session.
+    if cluster_configured() and request.model and request.model not in CHAT_TASKS:
+        raise HTTPException(status_code=400, detail="Dieses Modell ist im Cluster-Chat nicht freigegeben.")
+    with reserve_chat_turn(request, current_user.id, db):
+        return await _chat_with_liara(request, current_user, db)
+
+
+async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session):
+    """Chat mit Liara über Ollama mit Intent Detection und Personalisierung."""
+    # Nested DB contexts close their own session. Persist via the request session.
     request_db = db
 
     # Mirko Debug Logging
@@ -656,9 +499,30 @@ async def chat_with_liara(
             message=request.message
         )
     
+    direct_model = "local"
+    history = direct = user_prefs = snapshot = None
     try:
-        # 0a. Bild-Generierungs-Intent Detection (VOR allem anderen)
-        if _detect_image_generation_request(request.message):
+        if request.session_id and (MoodSystem.needs_context(request.message) or continuation(request.message)):
+            from services.chat_stream.prompt_stage import load_canonical_history
+            history = load_canonical_history(
+                request_db, request.session_id, user_id=current_user.id, limit=HISTORY_LIMIT
+            )
+        direct = local_reply(request.message, history=history)
+        if not (direct or request.attachments or request.context) and needs_meeting_clarification(request.message):
+            user_prefs = get_user_preferences(request_db, current_user.id)
+            snapshot = observe_message(
+                request.message, db=request_db, user_id=current_user.id, session_id=request.session_id,
+                history=history, memory_enabled=user_prefs.get("memory_enabled"), plain=True,
+            )
+            direct, direct_model = await asyncio.to_thread(
+                meeting_reply, request.message, current_user.id, user_prefs.get("custom_instructions"),
+                request.model or "task:fast",
+            )
+        detector = get_intent_detector()
+        plan = read_plan(request.message, request.attachments)
+        skip_actions = direct or plan or is_text_resume(request.message)
+        intent = None if skip_actions else detector.detect(request.message)
+        if not skip_actions and detector.is_image_request(request.message, intent):
             image_service = get_image_generation_service()
             
             if not image_service.is_enabled():
@@ -708,7 +572,7 @@ async def chat_with_liara(
         health_component = None
         
         # Prüfe auf Health Check Keywords
-        if any(keyword in message_lower for keyword in HEALTH_CHECK_KEYWORDS):
+        if not direct and not intent and any(keyword in message_lower for keyword in HEALTH_CHECK_KEYWORDS):
             # Prüfe Admin-Rechte
             from api.models.base_models import UserRole
             if current_user.role != UserRole.ADMIN:
@@ -763,9 +627,6 @@ async def chat_with_liara(
                     action_result=health_result
                 )
         
-        # 1. Intent Detection
-        detector = get_intent_detector()
-        intent = detector.detect(request.message)
         action_result = None
         
         # 2. Führe Aktion aus wenn Intent erkannt
@@ -791,19 +652,47 @@ async def chat_with_liara(
                 
                 # LIST Intents
                 elif intent == 'list_tasks':
-                    action_result = await executor.execute_list_tasks(current_user.id)
+                    action_result = await executor.execute_list_tasks(current_user.id, request.message)
                 elif intent == 'list_events':
                     action_result = await executor.execute_list_events(current_user.id)
                 elif intent == 'list_notes':
-                    action_result = await executor.execute_list_notes(current_user.id)
+                    action_result = await executor.execute_list_notes(current_user.id, request.message)
         
         # 3. Mood-Detection und Update (per-user, DB-backed)
-        mood_system = MoodSystem(current_user.id)
-        interaction_type = MoodSystem.detect_interaction_type(request.message)
-        new_mood = mood_system.update_mood(interaction_type, intensity=0.5)
+        mood_system = MoodSystem(current_user.id, session_id=request.session_id)
+        interaction_type = MoodSystem.detect_interaction_type(request.message, history=history)
+        intensity = MoodSystem.chat_intensity(request.message, interaction_type)
+
+        def finish_mood(answer):
+            if not answer or not answer.strip():
+                raise HTTPException(status_code=502, detail="Keine abschließende Antwort erhalten.")
+            return mood_system.update_mood(
+                interaction_type, intensity=intensity,
+                turn_key=f"turn:{request.turn_id}" if request.turn_id else None,
+            )
         
-        # 4. Wenn Aktion erfolgreich: Bestätigungsnachricht
-        if action_result and action_result.get('success'):
+        if direct:
+            if request.session_id and request.turn_id:
+                try:
+                    _, new_mood = persist_local_turn(
+                        mood_system, interaction_type, intensity, f"turn:{request.turn_id}",
+                        request.message, direct.text, model=direct_model,
+                    )
+                except DuplicateTurn as exc:
+                    raise HTTPException(409, "Diese Nachricht wurde bereits beantwortet.") from exc
+                except LookupError as exc:
+                    raise HTTPException(404, "Chat nicht gefunden.") from exc
+            else:
+                new_mood = finish_mood(direct.text)
+                if request.session_id:
+                    persist_chat_turn(request_db, request.session_id, current_user.id, request.message,
+                                      direct.text, model=direct_model, mood=new_mood.value)
+            return ChatResponse(response=direct.text, model_used=direct_model,
+                                intent=direct.intent, mood=new_mood.value)
+
+        # 4. Bestätigung oder Rückfrage direkt an den Nutzer zurückgeben
+        if action_result and (action_result.get('success') or action_result.get('needs_clarification')):
+            new_mood = finish_mood(action_result.get('message'))
             if request.session_id:
                 persist_chat_turn(request_db, request.session_id, current_user.id, request.message, action_result['message'], model=request.model or "llama3.2:3b", mood=new_mood.value)
             return ChatResponse(
@@ -818,6 +707,7 @@ async def chat_with_liara(
         # Intelligente Backend-Auswahl basierend auf Request-Typ
         # Personal#29 B6: linepd routes (model/node by task), so the local
         # Hailo/vLLM/llama.cpp router is bypassed unless Hailo is switched on.
+        selection_result = None
         legacy_routing = hailo_enabled()
         if legacy_routing:
             backend_router: BackendRouter = get_backend_router()
@@ -842,13 +732,9 @@ async def chat_with_liara(
             backend_used = "linep" if cluster_configured() else "ollama"
         # === END HAILO INTEGRATION ===
         
-        # 5. Personalisiertes System Prompt basierend auf User
         personalized_context = _get_personalized_context(current_user)
 
-        # 6. Aktuelle Zeit/Datum für Kontext
-        temporal_context = f"\n\nAktuelle Zeit: {build_temporal_context()}"
 
-        # 7. Lade globalen System Prompt aus Config (falls vorhanden)
         with get_db_context() as db:
             config_service = get_config_service(db)
             global_system_prompt = config_service.get_system_prompt()
@@ -856,25 +742,46 @@ async def chat_with_liara(
             # 7b. Per-User Preferences: Personality-Preset + Individuelle Anweisungen
             user_prefs = get_user_preferences(db, current_user.id)
 
-        personality_instructions_block = build_personality_and_instructions_block(
-            current_user.username, user_prefs["personality"], user_prefs["custom_instructions"]
-        ) + "\n\n" + build_diagram_instructions() + "\n\n" + build_safety_dimensioning_instructions() + "\n\n" + build_no_fabrication_instructions()
+        plain = not (direct or request.attachments or request.context or action_result or plan)
+        snapshot = observe_message(
+            request.message, db=request_db, user_id=current_user.id, session_id=request.session_id,
+            history=history, memory_enabled=user_prefs.get("memory_enabled"), plain=plain,
+        )
 
-        # 8. Normaler Chat wenn keine Aktion oder Aktion fehlgeschlagen
+        personality_instructions_block = "\n\n".join((
+            build_personality_and_instructions_block(
+                current_user.username, user_prefs["personality"], user_prefs["custom_instructions"]
+            ),
+            build_diagram_instructions(),
+            build_safety_dimensioning_instructions(),
+            build_no_fabrication_instructions(),
+            build_multipart_instructions(),
+        ))
+
         from liara_engine.nlp.ollama_client import ask_liara, LIARA_SYSTEM_PROMPT
 
         # Tool-aware System-Prompt abrufen
-        tool_system_prompt = _get_tool_aware_system_prompt()
+        followup = continuation(request.message, history)
+        review = reply_review(
+            request.message, interaction_type, followup, history=history,
+            memory_enabled=user_prefs.get("memory_enabled") if not (request.attachments or request.context) else None,
+        )
+        no_tools = review is not None or (followup is not None and followup.text_only)
+        temporal_context = "\n\n" + temporal_prompt(request.message, not no_tools)
+        offered = frozenset() if no_tools else frozenset(
+            tool.name for tool in get_tool_registry().list_tools()
+            if tool.name not in CHAT_DELEGATION_EXCLUDED_TOOLS
+        )
+        plan = plan if not no_tools and all(c["function"]["name"] in offered for c in plan) else []
+        tool_system_prompt = SUMMARY if plan else ("" if no_tools else _get_tool_aware_system_prompt())
 
-        # Kombiniere: Global Prompt (falls vorhanden) + User Context + Time + Mood + Tools
-        if global_system_prompt:
-            # Global Prompt überschreibt Default, aber User-Context wird angehängt
-            combined_prompt = f"{global_system_prompt}\n\n{personalized_context}{temporal_context}\n\n{personality_instructions_block}\n\n{tool_system_prompt}"
-        else:
-            # Fallback auf Default Prompt
-            combined_prompt = f"{LIARA_SYSTEM_PROMPT}{temporal_context}\n\n{personality_instructions_block}\n\n{tool_system_prompt}"
-        
-        mood_modifier = mood_system.get_system_prompt_modifier()
+        base_prompt = global_system_prompt or LIARA_SYSTEM_PROMPT
+        combined_prompt = (
+            f"{base_prompt}\n\n{personalized_context}{temporal_context}\n\n"
+            f"{personality_instructions_block}\n\n{tool_system_prompt}"
+        )
+        combined_prompt += "\n\n" + build_request_scope_instructions(user_prefs.get("memory_enabled"))
+        mood_modifier = MoodSystem.response_snapshot(mood_system.get_snapshot(), interaction_type, intensity)["modifier"]
         context_with_mood = f"Mood: {mood_modifier}"
         
         # Original context from request
@@ -885,8 +792,21 @@ async def chat_with_liara(
         if action_result and not action_result.get('success'):
             context_with_mood += f"\n\nHinweis: Aktion '{intent}' fehlgeschlagen: {action_result.get('error')}"
         
-        # === BACKEND ROUTING DECISION ===
-        # Nutze Backend Router um beste Inferenz-Engine zu wählen
+        if followup:
+            combined_prompt += f"\n\nFür diese Antwort gilt: {followup.instruction}"
+            if history:
+                # Keep past messages in user context, outside the system instructions.
+                context_with_mood += "\n\nBisheriger Gesprächsverlauf (nur Kontext):\n" + json.dumps(
+                    history, ensure_ascii=False
+                )
+
+        if review and review.instruction:
+            combined_prompt += f"\n\n{review.instruction}"
+
+        if plan:
+            context_with_mood += await read_context(
+                plan, offered, get_tool_executor(), request, current_user.id, user_prefs["custom_instructions"]
+            )
         if legacy_routing and selected_backend == BackendType.HAILO and is_vision_request:
             # Vision über Hailo-8L (6W, 5ms latency)
             try:
@@ -939,20 +859,29 @@ async def chat_with_liara(
             )
             backend_used = "linep" if cluster_configured() else "ollama"
             backend_fallback = False
-        # === END BACKEND ROUTING ===
         
-        # Prüfe auf Tool-Call und führe aus
-        response_text, tool_result = await _execute_tool_call_if_needed(response_text, current_user.id)
-        
-        # Falls Tool verwendet: Zweite LLM-Anfrage mit Tool-Result
-        if tool_result:
-            tool_result_context = context_with_mood + "\n\n" + _format_tool_result_for_llm(tool_result)
-            response_text = ask_liara(
-                message=request.message,
-                context=tool_result_context,
-                custom_system_prompt=combined_prompt
+        quality = AnswerQuality(request.message)
+        tool_result = None
+        if not no_tools and not plan:
+            response_text, tool_result = await _execute_tool_call_if_needed(
+                response_text, current_user.id, request.message, offered, user_prefs["custom_instructions"]
             )
         
+        if tool_result:
+            quality.observe(tool_result.get("tool"), tool_result)
+            final_prompt = combined_prompt.replace(tool_system_prompt, "") + (
+                "\n\nDer Werkzeugschritt ist beendet. Nutze das Ergebnis als Daten und beantworte "
+                "die ursprüngliche Frage direkt. Keine weiteren Aufrufe oder XML-Blöcke."
+            )
+            response_text = ask_liara(
+                message="Werkzeugergebnis:\n" + format_tool_result(tool_result),
+                context=context_with_mood + "\n\nUrsprüngliche Frage:\n" + request.message,
+                custom_system_prompt=final_prompt,
+            )
+        response_text = safe_reply(response_text, request.message, tool_result,
+                                   offered if not plan else (), user_prefs["custom_instructions"])
+        response_text = review.check(response_text) if review else quality.finish(response_text)
+        new_mood = finish_mood(response_text)
         # Mirko Debug Logging
         if should_log_for_user(current_user.username):
             mlogger.log_response_sent(
@@ -979,8 +908,12 @@ async def chat_with_liara(
             mood=new_mood.value
         )
         
+    except LinepOutputLimitError as exc:
+        raise HTTPException(status_code=502, detail=OUTPUT_LIMIT_MESSAGE) from exc
     except ImportError:
         # Fallback: Direkter Ollama-Call
+        if cluster_configured():
+            raise HTTPException(status_code=503, detail="Cluster-Chat ist momentan nicht verfügbar")
         payload = {
             "model": request.model or "llama3.2:3b",
             "messages": [
@@ -1003,7 +936,10 @@ async def chat_with_liara(
                 timeout=120  # Erhöht von 60 auf 120 Sekunden
             )
             response.raise_for_status()
-            response_text = response.json()["message"]["content"]
+            result = response.json()
+            response_text = safe_reply(result["message"]["content"], request.message)
+            if not result.get("done") or result.get("done_reason") == "length" or not response_text.strip():
+                raise ValueError("Keine vollständige Antwort erhalten.")
 
             if request.session_id:
                 persist_chat_turn(request_db, request.session_id, current_user.id, request.message, response_text, model=request.model or "llama3.2:3b")
@@ -1025,6 +961,10 @@ async def chat_with_liara(
             status_code=500,
             detail=f"Chat error: {str(e)}"
         )
+    finally:
+        observe_recall(request.message, history=snapshot if snapshot is not None else history, local=bool(direct),
+                       memory_enabled=user_prefs.get("memory_enabled") if user_prefs else None,
+                       session_verified=True if snapshot is not None or history else None)
 
 
 class ImageGenerationRequest(BaseModel):

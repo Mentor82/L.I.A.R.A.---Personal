@@ -3,8 +3,11 @@ Pydantic Schemas für Tasks API.
 """
 
 from datetime import datetime
-from typing import Optional, List
-from pydantic import BaseModel, Field
+from typing import Annotated, Optional, List
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+
+TaskTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 
 
 class TaskBase(BaseModel):
@@ -18,12 +21,12 @@ class TaskBase(BaseModel):
 
 class TaskCreate(TaskBase):
     """Schema for creating a new task."""
-    pass
+    title: TaskTitle
 
 
 class TaskUpdate(BaseModel):
     """Schema for updating a task (all fields optional)."""
-    title: Optional[str] = Field(None, min_length=1, max_length=255)
+    title: Optional[TaskTitle] = None
     description: Optional[str] = None
     completed: Optional[bool] = None
     priority: Optional[str] = Field(None, pattern="^(low|medium|high)$")
@@ -38,8 +41,7 @@ class TaskResponse(TaskBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True  # Enables ORM mode
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TaskList(BaseModel):

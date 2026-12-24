@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { agentAPI, chatAPI } from '../services/api';
+import { agentAPI } from '../services/api';
 import { parseSSEStream } from '../services/sseClient';
 import MarkdownMessage from './MarkdownMessage';
 
@@ -9,7 +9,6 @@ import MarkdownMessage from './MarkdownMessage';
  */
 export default function WorkspaceAgentHubView({
   sessionId,
-  models = [],
   selectedModel,
   onModelChange,
   onOpenFile,
@@ -25,10 +24,17 @@ export default function WorkspaceAgentHubView({
   const [finalAnswer, setFinalAnswer] = useState(null);
   const [finalAnswerFile, setFinalAnswerFile] = useState(null);
   const [error, setError] = useState(null);
-  const [paused, setPaused] = useState(false);
+  const [checkpoint, setCheckpoint] = useState(null);
+  const [stopping, setStopping] = useState(false);
+  const paused = checkpoint?.agent === selectedAgent && checkpoint.session === sessionId;
   const [pauseSummary, setPauseSummary] = useState(null);
   const [currentStep, setCurrentStep] = useState(0);
   const eventsEndRef = useRef(null);
+  const modelChangeRef = useRef(onModelChange);
+
+  useEffect(() => {
+    modelChangeRef.current = onModelChange;
+  }, [onModelChange]);
 
   useEffect(() => {
     agentAPI.getTypes()
@@ -37,8 +43,8 @@ export default function WorkspaceAgentHubView({
           setAgents(data.agents);
           const defaultAgent = data.agents[0];
           setSelectedAgent(defaultAgent.id);
-          if (defaultAgent.default_model && onModelChange) {
-            onModelChange(defaultAgent.default_model);
+          if (defaultAgent.default_model) {
+            modelChangeRef.current?.(defaultAgent.default_model);
           }
         }
       })
@@ -66,7 +72,9 @@ export default function WorkspaceAgentHubView({
     setError(null);
     setFinalAnswer(null);
     setFinalAnswerFile(null);
-    setPaused(false);
+    setCheckpoint(null);
+    setCurrentTaskId(null);
+    setStopping(false);
     setPauseSummary(null);
     if (!resume) {
       setStepEvents([]);
@@ -82,6 +90,7 @@ export default function WorkspaceAgentHubView({
         model: selectedModel || undefined,
         max_steps: 15,
         resume,
+        resume_id: resume ? checkpoint.id : undefined,
       });
 
       if (!res?.task_id) {
@@ -110,6 +119,7 @@ export default function WorkspaceAgentHubView({
       console.error('Agent Task Fehler:', err);
       setError(err.message || 'Fehler beim Ausführen des Agenten.');
     } finally {
+      setStopping(false);
       setIsRunning(false);
       onFilesChanged?.();
     }
@@ -130,30 +140,31 @@ export default function WorkspaceAgentHubView({
     } else if (type === 'tool_result') {
       setStepEvents((prev) => [
         ...prev,
-        { type: 'tool_result', tool: data.tool, result: data.result, step: data.step, timestamp },
+        { type: 'tool_result', tool: data.tool, result: data.result, reused: data.reused, step: data.step, timestamp },
       ]);
     } else if (type === 'done') {
       setFinalAnswer(data.answer);
       setFinalAnswerFile(data.answer_file || null);
-      setIsRunning(false);
     } else if (type === 'error') {
       setError(data.error);
-      setIsRunning(false);
-    } else if (type === 'paused') {
-      setPaused(true);
-      setPauseSummary(data.summary || null);
-      setIsRunning(false);
+    } else if (type === 'paused' || type === 'cancelled') {
+      if (data.resume_id) {
+        setCheckpoint({ id: data.resume_id, agent: selectedAgent, session: sessionId, reason: type, message: data.message });
+        setPauseSummary(data.summary || null);
+      } else {
+        setError(data.message || 'Aufgabe gestoppt. Kein Zwischenstand verfügbar.');
+      }
     }
   };
 
   const cancelTask = async () => {
-    if (!currentTaskId || !isRunning) return;
+    if (!currentTaskId || !isRunning || stopping) return;
+    setStopping(true);
     try {
       await agentAPI.cancelTask(currentTaskId);
-      setIsRunning(false);
-      setError('Task durch Benutzer abgebrochen.');
     } catch (err) {
-      console.error('Fehler beim Abbrechen:', err);
+      setStopping(false);
+      setError(err.message || 'Abbruch konnte nicht angefordert werden.');
     }
   };
 
@@ -210,8 +221,8 @@ export default function WorkspaceAgentHubView({
         />
         <div className="agent-prompt-actions">
           {isRunning ? (
-            <button className="agent-btn danger" onClick={cancelTask}>
-              ⏹ Stoppen (Schritt {currentStep})
+            <button className="agent-btn danger" onClick={cancelTask} disabled={!currentTaskId || stopping}>
+              {stopping ? 'Abbruch angefordert …' : <>⏹ Stoppen (Schritt {currentStep})</>}
             </button>
           ) : paused ? (
             <>
@@ -250,9 +261,9 @@ export default function WorkspaceAgentHubView({
 
           {paused && !isRunning && (
             <div className="trace-paused-card">
-              <p><strong>Schritt-Budget erreicht.</strong></p>
+              <p><strong>{checkpoint.reason === 'cancelled' ? 'Aufgabe gestoppt.' : checkpoint.message || 'Aufgabe pausiert.'}</strong></p>
               {pauseSummary && <p className="trace-pause-summary">{pauseSummary}</p>}
-              <span className="trace-hint">Klick "Fortsetzen" - der Agent knüpft am gespeicherten Stand an.</span>
+              <span className="trace-hint">Mit „Fortsetzen“ arbeitet der Agent vom gespeicherten Stand aus weiter.</span>
             </div>
           )}
 
@@ -282,7 +293,7 @@ export default function WorkspaceAgentHubView({
                 <div className="trace-tool-result">
                   <div className="trace-event-title">
                     <span className="trace-icon">📋</span>
-                    <strong>Observation: <code>{evt.tool}</code></strong>
+                    <strong>{evt.reused ? 'Vorhandenes Ergebnis' : 'Ergebnis'} · <code>{evt.tool}</code></strong>
                   </div>
                   <pre className="trace-result-code">
                     {typeof evt.result === 'object' ? JSON.stringify(evt.result, null, 2) : evt.result}

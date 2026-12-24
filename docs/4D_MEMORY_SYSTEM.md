@@ -1,5 +1,7 @@
 # 🧠 4D Memory System
 
+[Recall-Gate im Shadow-Modus lokal prüfen und auswerten](RECALL_SHADOW.md)
+
 **Version:** 2.6.0  
 **Erstellt:** 2025-12-03  
 **Status:** ✅ Produktiv

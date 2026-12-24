@@ -5,7 +5,44 @@ Pydantic Schemas für Notes API.
 from __future__ import annotations
 from datetime import datetime
 from typing import Optional, List
-from pydantic import BaseModel, Field
+from html.parser import HTMLParser
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class _NoteText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"p", "br", "li", "div", "h1", "h2", "h3", "pre"}:
+            self.parts.append(" ")
+
+
+def note_text(content):
+    parser = _NoteText()
+    parser.feed(content or "")
+    parser.close()
+    return " ".join("".join(parser.parts).split())
+
+
+class _NoteInput(BaseModel):
+    @field_validator("title", "content", "tags", "is_archived", "is_pinned",
+                     "is_expanded", "order_index", check_fields=False)
+    @classmethod
+    def validate_value(cls, value, info):
+        if value is None:
+            raise ValueError("Field cannot be null")
+        if info.field_name == "title":
+            value = value.strip()
+            if not value:
+                raise ValueError("Missing title")
+        if info.field_name == "content" and not note_text(value):
+            raise ValueError("Missing content")
+        return value
 
 
 class NoteBase(BaseModel):
@@ -17,12 +54,12 @@ class NoteBase(BaseModel):
     parent_id: Optional[int] = Field(None, description="Parent note ID for hierarchy")
 
 
-class NoteCreate(NoteBase):
+class NoteCreate(NoteBase, _NoteInput):
     """Schema for creating a new note."""
     pass
 
 
-class NoteUpdate(BaseModel):
+class NoteUpdate(_NoteInput):
     """Schema for updating a note (all fields optional)."""
     title: Optional[str] = Field(None, min_length=1, max_length=255)
     content: Optional[str] = Field(None, min_length=1)
@@ -50,8 +87,7 @@ class NoteResponse(NoteBase):
     updated_at: datetime
     children: Optional[List['NoteResponse']] = None  # Recursive for tree structure
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class NoteList(BaseModel):

@@ -2,15 +2,19 @@ import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { chatAPI, moodAPI } from '../services/api';
 import { chatArchiveAPI } from '../services/chatArchiveService';
-import { getChatSessions, createChatSession, getSessionMessages, deleteChatSession, updateMessageTaskItem } from '../services/chatService';
+import { getChatSessions, createChatSession, getSessionMessages, deleteChatSession } from '../services/chatService';
+import { replyTarget, replyUpdate, syncInterruptedReply } from '../utils/streamReply';
 import { streamChatSSE } from '../services/sseClient';
 import WebSearchResults from './WebSearchResults';
-import MarkdownMessage from './MarkdownMessage';
-import SentimentIndicator, { SentimentBadge } from './SentimentIndicator';
+import { useConversation, useReadingPosition } from './chat/useConversation';
+import { Answer, Checklist, MessageActions, JumpToEnd, HistoryFilter, SessionButtons } from './chat/ChatControls';
+import { moodLabel } from '../utils/moodLabels';
+import { SentimentBadge } from './SentimentIndicator';
 import { MemoryIndicator, MemoryBadge } from './MemoryIndicator';
 import liaraLogo from '../assets/LIARA-LOGO.png';
 import { compressAndFormatImage } from '../utils/imageCompressor';
 import './Chat.css';
+import { normalizeChatTask, chatTaskOptions, FALLBACK_CHAT_TASKS, selectOptimalModel } from '../utils/chatTasks';
 
 // Collapsible display for reasoning-model output (deepseek-r1 etc.), kept
 // separate from the answer by the backend's thinking_splitter. Auto-expanded
@@ -44,7 +48,6 @@ function ThinkingBlock({ thinking, isAnswering }) {
 }
 
 import {
-  TaskListBlock,
   AgentStepsBlock,
   WebSourcesBlock,
   ImageResultsBlock,
@@ -54,28 +57,14 @@ import {
   ChatBubbleFooter,
   SessionContextBar
 } from './chat/ChatCards';
-import {
-  AGENT_STEP_ICON,
-  formatSourceDate,
-  FACTCHECK_ICON,
-  PROPOSAL_ACTION_LABELS
-} from './chat/chatCardHelpers';
+import { generateChatTitle, buildFullMessageText } from './chat/chatText';
 import { analyzeSentimentDebounced } from '../services/sentimentService';
 
-function Chat() {
-  const [message, setMessage] = useState('');
-  const [chatSessions, setChatSessions] = useState(() => {
-    try {
-      const saved = localStorage.getItem('liara_chat_sessions');
-      return saved ? JSON.parse(saved) : [{ id: Date.now(), title: 'Neue Konversation', messages: [], timestamp: new Date().toISOString() }];
-    } catch {
-      return [{ id: Date.now(), title: 'Neue Konversation', messages: [], timestamp: new Date().toISOString() }];
-    }
-  });
-  const [activeSessionId, setActiveSessionId] = useState(() => {
-    const saved = localStorage.getItem('liara_active_session');
-    return saved ? parseInt(saved) : chatSessions[0]?.id;
-  });
+function Chat({ user }) {
+  const [chatSessions, setChatSessions] = useState([]);
+  const [activeSessionId, setActiveSessionId] = useState(null);
+  const { message, setMessage, beginSend, history, handleTaskToggle, forget } =
+    useConversation(user.id, activeSessionId, chatSessions, setChatSessions);
   const [historySidebarOpen, setHistorySidebarOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   // Separate from `loading`: `loading` only covers the gap before the FIRST
@@ -109,7 +98,7 @@ function Chat() {
   const [searchIntent, setSearchIntent] = useState(null);
   const [models, setModels] = useState([]);
   const [selectedModel, setSelectedModel] = useState(() => {
-    return localStorage.getItem('liara_selected_model') || 'llama3.2:3b';
+    return normalizeChatTask(localStorage.getItem('liara_selected_model'));
   });
   const [autoModelSelection, setAutoModelSelection] = useState(() => {
     const saved = localStorage.getItem('liara_auto_model');
@@ -132,7 +121,7 @@ function Chat() {
   const [hailoTask, setHailoTask] = useState('detect');       // hailo task: detect|pose|segment
   const [hailoModel, setHailoModel] = useState('yolov8n');    // hailo model selection
   const [hailoConfidence, setHailoConfidence] = useState(0.5); // hailo confidence (detect only)
-  const messagesEndRef = useRef(null);
+  const textareaRef = useRef(null);
   const abortControllerRef = useRef(null);
   const fileInputRef = useRef(null);
   const isSendingRef = useRef(false);  // Atomarer Flag gegen Race Conditions
@@ -148,20 +137,7 @@ function Chat() {
   const activeSession = chatSessions.find(s => s.id === activeSessionId) || chatSessions[0];
   const messages = activeSession?.messages || [];
 
-  // Auto-scroll zu neuester Nachricht
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
-
-  useEffect(() => {
-    scrollToBottom();
-    try {
-      localStorage.setItem('liara_chat_sessions', JSON.stringify(chatSessions));
-      localStorage.setItem('liara_active_session', activeSessionId.toString());
-    } catch (error) {
-      console.error('Error saving chat sessions:', error);
-    }
-  }, [chatSessions, activeSessionId]);
+  const scroll = useReadingPosition(activeSessionId, messages);
 
   // Polls (not a single timeout) so a late-arriving event within the
   // request's own lifetime clears `stalled` again via the touch in the SSE
@@ -188,12 +164,14 @@ function Chat() {
         const data = await chatAPI.getModels();
         console.log('Models loaded:', data);
         if (data.models && data.models.length > 0) {
-          setModels(data.models);
+          const tasks = chatTaskOptions(data.models);
+          setModels(tasks);
+          setSelectedModel(current => tasks.some(t => t.name === current) ? current : tasks[0].name);
           
           // NUR setze empfohlenes Model wenn User noch KEIN Model gewählt hat
           const savedModel = localStorage.getItem('liara_selected_model');
           if (!savedModel) {
-            const recommended = data.models.find(m => m.recommended);
+            const recommended = tasks.find(m => m.recommended);
             if (recommended) {
               setSelectedModel(recommended.name);
             }
@@ -201,40 +179,45 @@ function Chat() {
         } else {
           // Fallback: Zeige zumindest das aktuell ausgewählte Model
           console.warn('No models returned from API, using fallback');
-          setModels([
-            { name: 'llama3.2:3b', speed: '⚡ Schnell', recommended: true },
-            { name: 'llama3.2:1b', speed: '⚡⚡ Sehr schnell', recommended: false }
-          ]);
+          setModels(FALLBACK_CHAT_TASKS);
         }
       } catch (error) {
         console.error('Error loading models:', error);
         // Fallback bei Fehler
-        setModels([
-          { name: 'llama3.2:3b', speed: '⚡ Schnell', recommended: true },
-          { name: 'llama3.2:1b', speed: '⚡⚡ Sehr schnell', recommended: false }
-        ]);
+        setModels(FALLBACK_CHAT_TASKS);
       }
     };
 
     fetchModels();
   }, []);
 
-  // Lade aktuellen Mood
   useEffect(() => {
+    setLiveSentiment(null);
+    return analyzeSentimentDebounced(message, setLiveSentiment, 800);
+  }, [message, activeSessionId]);
+
+  // A stream supplies its own tone. Ignore any older status request until it ends.
+  useEffect(() => {
+    if (generating) return;
+    setCurrentMood(null);
+    let active = true;
+    let timer;
     const fetchMood = async () => {
       try {
-        const data = await moodAPI.getStatus();
-        setCurrentMood(data.current_mood);
+        const data = await moodAPI.getStatus(activeSessionId);
+        if (active) setCurrentMood(data.current_mood);
       } catch (error) {
-        console.error('Error loading mood:', error);
+        if (active) console.error('Error loading mood:', error);
+      } finally {
+        if (active) timer = setTimeout(fetchMood, 10000);
       }
     };
-
     fetchMood();
-    // Refresh alle 10 Sekunden
-    const interval = setInterval(fetchMood, 10000);
-    return () => clearInterval(interval);
-  }, []);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [generating, activeSessionId]);
 
   // Catch-all for activeSessionId changing via any path (new session,
   // mount-time restore, etc.) - switchSession's own explicit reset above
@@ -279,27 +262,14 @@ function Chat() {
               const messages = await getSessionMessages(activeId);
               if (sessionActionTakenRef.current) return;
               setChatSessions(prev => prev.map(s =>
-                s.id === activeId ? { ...s, messages } : s
+                s.id === activeId && !s.messages.length ? { ...s, messages } : s
               ));
             } catch (error) {
               console.error('Failed to load active session messages:', error);
             }
           }
         } else {
-          // The DB is the source of truth. An empty result here must
-          // replace whatever local/localStorage state we started with -
-          // otherwise a browser previously used by a different account
-          // keeps showing that account's cached sessions indefinitely,
-          // since nothing else would ever clear them for an account
-          // that genuinely has zero sessions of its own.
-          //
-          // This must be a real DB session, not a client-only Date.now()
-          // id: the chat/vision/hailo-vision endpoints persist server-side
-          // using this session_id, and silently skip persistence (only
-          // logged, never surfaced) when the id doesn't exist in
-          // chat_sessions - so a fake local id would let a user's very
-          // first conversation look fine in the UI while never actually
-          // being persisted.
+          // Only a server-issued ID can safely receive a turn.
           const dbSession = await createChatSession('Neue Konversation');
           if (sessionActionTakenRef.current) return;
           const freshSession = { id: dbSession.id, title: dbSession.title, messages: [], timestamp: dbSession.created_at };
@@ -307,15 +277,17 @@ function Chat() {
           setActiveSessionId(freshSession.id);
         }
       } catch (error) {
-        console.error('Failed to load sessions from DB, using localStorage:', error);
-        // Keep localStorage sessions as fallback
+        setErrorMessage('Chats konnten nicht geladen werden. Bitte erneut laden.');
+        console.error(error);
       }
     };
     
     loadSessions();
   }, []);
 
-  const handleStop = () => {
+  const handleStop = (event) => {
+    // Aborting can restore the draft and render Submit before click dispatch ends.
+    event.preventDefault();
     console.log('[Chat] Stop button pressed - aborting request');
     
     if (abortControllerRef.current) {
@@ -329,19 +301,6 @@ function Chat() {
     setIsSending(false);
     setSearchIntent(null);
     
-    // Add system message about stopped request
-    setChatSessions(prev => prev.map(session => 
-      session.id === activeSessionId 
-        ? { 
-            ...session, 
-            messages: [...session.messages, {
-              role: 'system',
-              content: '⚠️ Anfrage wurde abgebrochen.',
-              timestamp: new Date().toISOString()
-            }]
-          }
-        : session
-    ));
   };
 
   const handleArchiveToWorkspace = async () => {
@@ -375,63 +334,13 @@ function Chat() {
     }
   };
 
-  // Auto-Model-Selection: Wähle optimales Model basierend auf Anfrage
-  const selectOptimalModel = (text) => {
-    const lower = text.toLowerCase();
-    
-    // Entscheidungsmatrix
-    const matrix = {
-      // Komplexe Aufgaben → llama3.2:3b (größeres Model)
-      complex: [
-        'erkläre', 'explain', 'schreibe', 'write', 'code', 'funktion', 'function',
-        'programmier', 'develop', 'erstelle eine', 'create a', 'implementier',
-        'analyse', 'analyze', 'vergleiche', 'compare', 'zusammenfass', 'summarize',
-        'übersetze', 'translate', 'berechne', 'calculate', 'löse', 'solve'
-      ],
-      
-      // Schnelle Antworten → llama3.2:1b (kleineres Model)
-      quick: [
-        'hallo', 'hi', 'hey', 'guten tag', 'wie geht', 'danke', 'thanks',
-        'ok', 'okay', 'ja', 'yes', 'nein', 'no', 'was ist', 'what is',
-        'kurz', 'quick', 'einfach', 'simple'
-      ],
-      
-      // Code-Generierung → llama3.2:3b
-      code: [
-        'javascript', 'python', 'php', 'html', 'css', 'sql', 'bash',
-        'react', 'vue', 'django', 'flask', 'laravel', 'node',
-        'class', 'def ', 'function', 'const ', 'let ', 'var '
-      ]
-    };
-    
-    // Prüfe Code-Keywords (höchste Priorität)
-    if (matrix.code.some(kw => lower.includes(kw))) {
-      return 'llama3.2:3b';
-    }
-    
-    // Prüfe komplexe Aufgaben
-    if (matrix.complex.some(kw => lower.includes(kw))) {
-      return 'llama3.2:3b';
-    }
-    
-    // Prüfe schnelle Anfragen
-    if (matrix.quick.some(kw => lower.includes(kw))) {
-      return 'llama3.2:1b';
-    }
-    
-    // Länge als Fallback-Kriterium
-    // Kurze Messages (<20 Wörter) → schnelles Model
-    // Lange Messages (>20 Wörter) → großes Model
-    const wordCount = text.split(/\s+/).length;
-    return wordCount < 20 ? 'llama3.2:1b' : 'llama3.2:3b';
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const handleSubmit = async (e, override) => {
+    e?.preventDefault();
+    if (!activeSessionId || generating || loading) return;
     
     const currentImageBase64 = selectedImageBase64;
     const currentImagePreview = imagePreview;
-    const trimmedMessage = message.trim() || (currentImageBase64 ? 'Beschreibe dieses Bild und erkläre die Details.' : '');
+    const trimmedMessage = (override ?? message).trim() || (currentImageBase64 ? 'Beschreibe dieses Bild und erkläre die Details.' : '');
     if (!trimmedMessage) return;
 
     // Reset image preview state
@@ -461,7 +370,7 @@ function Chat() {
     }
 
     // Auto-Model-Selection basierend auf Intent
-    let modelToUse = selectedModel;
+    let modelToUse = normalizeChatTask(selectedModel);
     if (autoModelSelection) {
       modelToUse = selectOptimalModel(trimmedMessage);
       console.log(`Auto-selected model: ${modelToUse} for message: "${trimmedMessage.substring(0, 50)}..."`);
@@ -490,7 +399,8 @@ function Chat() {
     setSearchIntent(null);
     setMemoryContext(null);  // Reset memory context
     setLiveSentiment(null);  // Reset live sentiment
-    setMessage('');
+    const finishDraft = override ? null : beginSend();
+    scroll.follow();
 
     // Create NEW abort controller for THIS request
     abortControllerRef.current = new AbortController();
@@ -512,21 +422,10 @@ function Chat() {
       riskScore: null
     };
 
-    let messageAdded = false;
-
     const updateAssistantMessage = (patch) => {
       setLoading(false);
       liaraMessage = { ...liaraMessage, ...patch };
-      setChatSessions(prev => prev.map(session => {
-        if (session.id !== activeSessionId) return session;
-        const msgIndex = session.messages.findIndex(m => m.id === assistantMessageId);
-        if (msgIndex === -1) {
-          return { ...session, messages: [...session.messages, liaraMessage] };
-        }
-        const nextMessages = [...session.messages];
-        nextMessages[msgIndex] = liaraMessage;
-        return { ...session, messages: nextMessages };
-      }));
+      setChatSessions(replyUpdate(activeSessionId, assistantMessageId, liaraMessage));
     };
 
     try {
@@ -537,6 +436,7 @@ function Chat() {
         message: trimmedMessage,
         model: modelToUse,
         session_id: activeSessionId,
+        ...(override ? replyTarget(messages.at(-1)) : {}),
         images: currentImageBase64 ? [currentImageBase64] : undefined
       }, {
         signal: requestAbortController.signal,
@@ -546,7 +446,9 @@ function Chat() {
         },
         onEvent: async (parsed) => {
           if (parsed.type === 'metadata') {
-            updateAssistantMessage({ model: parsed.model, mood: parsed.mood });
+            if (parsed.resumed_reply) setChatSessions(syncInterruptedReply(activeSessionId, parsed.resumed_reply));
+            if (parsed.mood) setCurrentMood(parsed.mood);
+            updateAssistantMessage({ model: parsed.model, mood: parsed.mood, promptId: parsed.user_message_id });
             if (parsed.context_tokens != null && parsed.context_limit != null) {
               setContextInfo({ tokens: parsed.context_tokens, limit: parsed.context_limit });
             }
@@ -567,63 +469,36 @@ function Chat() {
             });
           } else if (parsed.type === 'thinking') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               thinking: (liaraMessage.thinking || '') + (parsed.text || '')
             });
           } else if (parsed.type === 'tasks') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ tasks: parsed.items });
           } else if (parsed.type === 'agent_steps') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ agentSteps: parsed.items });
           } else if (parsed.type === 'web_sources') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ webSources: parsed.items });
           } else if (parsed.type === 'image_results') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ imageResults: parsed.items });
           } else if (parsed.type === 'factcheck') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({ factcheck: parsed.items });
           } else if (parsed.type === 'workspace_proposal') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               workspaceProposals: [...(liaraMessage.workspaceProposals || []), parsed]
             });
           } else if (parsed.type === 'workspace_artifact') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               workspaceArtifacts: [...(liaraMessage.workspaceArtifacts || []), parsed]
             });
           } else if (parsed.type === 'content') {
             setLoading(false);
-            if (!messageAdded) {
-              messageAdded = true;
-            }
             updateAssistantMessage({
               content: liaraMessage.content + (parsed.text || '')
             });
@@ -652,37 +527,14 @@ function Chat() {
         }
       });
 
-      // Mood-Refresh nach erfolgreicher Antwort
-      try {
-        const moodData = await moodAPI.getStatus();
-        setCurrentMood(moodData.current_mood);
-      } catch (moodError) {
-        console.error('[Chat] Mood-Status-Refresh fehlgeschlagen (nicht kritisch):', moodError);
-      }
-
+      if (requestAbortController.signal.aborted) updateAssistantMessage({ failure: 'Anfrage abgebrochen.' });
     } catch (error) {
-      if (error.name === 'AbortError') {
-        console.log('[Chat] Request aborted by user');
-        console.log(`[FRONTEND_LOG] ${timestamp} - REQUEST_ABORTED`);
-        return;
-      }
-      
-      console.error('[Chat] Error:', error);
-      console.log(`[FRONTEND_LOG] ${timestamp} - REQUEST_ERROR - ${error.message}`);
-      setErrorMessage(error.message || 'Fehler bei der Kommunikation mit Liara');
-      setChatSessions(prev => prev.map(session => 
-        session.id === activeSessionId 
-          ? { 
-              ...session, 
-              messages: [...session.messages, { 
-                role: 'error', 
-                content: error.message || 'Fehler bei der Kommunikation mit Liara. Ist das Backend erreichbar?',
-                timestamp: new Date().toISOString()
-              }]
-            }
-          : session
-      ));
+      updateAssistantMessage({
+        failure: error.name === 'AbortError' ? 'Anfrage abgebrochen.' :
+          error.message || 'Fehler bei der Kommunikation mit Liara'
+      });
     } finally {
+      finishDraft?.(liaraMessage.persisted ?? !liaraMessage.failure);
       console.log(`[FRONTEND_LOG] ${timestamp} - REQUEST_COMPLETE - Cleanup started`);
       setLoading(false);
       setGenerating(false);
@@ -699,48 +551,25 @@ function Chat() {
   };
 
   const handleKeyPress = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       // Trigger form submit event (verhindert doppelte Ausführung)
       e.target.form.requestSubmit();
     }
   };
 
-  const generateChatTitle = (messages) => {
-    if (messages.length === 0) return 'Neue Konversation';
-    
-    // Finde erste User-Nachricht
-    const firstUserMsg = messages.find(m => m.role === 'user');
-    if (!firstUserMsg) return 'Neue Konversation';
-    
-    // Nehme erste 50 Zeichen
-    let title = firstUserMsg.content.slice(0, 50);
-    
-    // Schneide bei Satzende ab, falls vorhanden
-    const sentenceEnd = title.search(/[.!?]/);
-    if (sentenceEnd > 10) {
-      title = title.slice(0, sentenceEnd);
-    }
-    
-    // Füge ... hinzu wenn gekürzt
-    if (firstUserMsg.content.length > title.length) {
-      title += '...';
-    }
-    
-    return title || 'Neue Konversation';
-  };
-
   // Auto-update Titel nach erster Nachricht
+  const activeMessageCount = messages.length;
   useEffect(() => {
-    if (activeSession && activeSession.messages.length > 0 && activeSession.title.startsWith('Chat ')) {
-      const newTitle = generateChatTitle(activeSession.messages);
-      setChatSessions(prev => prev.map(session => 
-        session.id === activeSessionId 
-          ? { ...session, title: newTitle }
-          : session
-      ));
-    }
-  }, [activeSession?.messages.length]);
+    if (!activeMessageCount) return;
+    setChatSessions(prev => {
+      const current = prev.find(session => session.id === activeSessionId);
+      if (!current?.title.startsWith('Chat ') || !current.messages.length) return prev;
+      const title = generateChatTitle(current.messages);
+      if (title === current.title) return prev;
+      return prev.map(session => session === current ? { ...session, title } : session);
+    });
+  }, [activeSessionId, activeMessageCount]);
 
   const clearChat = () => {
     setChatToDelete(activeSession);
@@ -755,13 +584,18 @@ function Chat() {
       // Delete from database
       await deleteChatSession(sessionIdToDelete);
 
+      forget(sessionIdToDelete);
+      if (activeSessionId !== sessionIdToDelete) {
+        setChatSessions(prev => prev.filter(s => s.id !== sessionIdToDelete));
+        return;
+      }
       // Remove from local state
       setChatSessions(prev => prev.filter(s => s.id !== sessionIdToDelete));
 
       // Switch to another session or create new one
       if (chatSessions.length > 1) {
         const remaining = chatSessions.filter(s => s.id !== sessionIdToDelete);
-        setActiveSessionId(remaining[0].id);
+        await switchSession(remaining[0].id);
       } else {
         // Create new session
         await createNewChat();
@@ -770,61 +604,6 @@ function Chat() {
       console.error('Failed to delete chat:', error);
       setErrorMessage('Fehler beim Löschen des Chats');
     }
-  };
-
-  // Plain-text rendering of everything a message bubble can show, not just
-  // msg.content - the copy button used to silently drop Denkprozess/Agent/
-  // Quellen/Faktencheck/Aufgaben, which only ever lived in the bubble's own
-  // separate collapsible blocks. Mirrors the bubble's own render order
-  // (ThinkingBlock -> AgentStepsBlock -> WebSourcesBlock -> ImageResultsBlock ->
-  // FactCheckBlock -> WorkspaceProposalsBlock -> TaskListBlock -> content ->
-  // footer) so the
-  // copied text reads the same top-to-bottom as the bubble itself.
-  const buildFullMessageText = (msg) => {
-    const parts = [];
-
-    if (msg.thinking) {
-      parts.push(`🧠 Denkprozess:\n${msg.thinking}`);
-    }
-    if (msg.agentSteps && msg.agentSteps.length > 0) {
-      const lines = msg.agentSteps.map((s) => `${AGENT_STEP_ICON[s.status] || '•'} ${s.label}`);
-      parts.push(`⚙️ Agent:\n${lines.join('\n')}`);
-    }
-    if (msg.webSources && msg.webSources.length > 0) {
-      const lines = msg.webSources.map((s, i) => {
-        const date = s.dated ? formatSourceDate(s.published_at) : 'kein Datum';
-        return `${i + 1}. ${s.title || s.url} (${s.domain}, ${date})\n   ${s.url}`;
-      });
-      parts.push(`📚 Quellen:\n${lines.join('\n')}`);
-    }
-    if (msg.imageResults && msg.imageResults.length > 0) {
-      const lines = msg.imageResults.map((img, i) => `${i + 1}. ${img.title || img.url}\n   ${img.url}`);
-      parts.push(`🖼️ Bilder:\n${lines.join('\n')}`);
-    }
-    if (msg.factcheck && msg.factcheck.length > 0) {
-      const lines = msg.factcheck.map((item) => {
-        const icon = FACTCHECK_ICON[item.confidence] || '•';
-        const source = item.source ? ` — ${item.source}` : '';
-        return `${icon} [${item.confidence}] ${item.label}${source}`;
-      });
-      parts.push(`🔎 Faktencheck:\n${lines.join('\n')}`);
-    }
-    if (msg.workspaceProposals && msg.workspaceProposals.length > 0) {
-      const lines = msg.workspaceProposals.map((p) => `- ${p.filename} (${PROPOSAL_ACTION_LABELS[p.action] || p.action})`);
-      parts.push(`📝 Workspace-Vorschläge:\n${lines.join('\n')}`);
-    }
-    if (msg.tasks && msg.tasks.length > 0) {
-      const lines = msg.tasks.map((t) => `[${t.done ? 'x' : ' '}] ${t.label}`);
-      parts.push(`📋 Aufgaben:\n${lines.join('\n')}`);
-    }
-    if (msg.content) {
-      parts.push(msg.content);
-    }
-    if (msg.model) {
-      parts.push(`— ${msg.model}${msg.mood ? ` · ${msg.mood}` : ''}`);
-    }
-
-    return parts.join('\n\n');
   };
 
   const handleCopyMessage = async (content, index) => {
@@ -839,6 +618,7 @@ function Chat() {
   };
 
   const createNewChat = async () => {
+    removeImage();
     sessionActionTakenRef.current = true;
     const title = `Chat ${chatSessions.length + 1}`;
 
@@ -855,75 +635,29 @@ function Chat() {
       setChatSessions(prev => [newSession, ...prev]);
       setActiveSessionId(newSession.id);
     } catch (error) {
-      console.error('Failed to create session in DB, using local only:', error);
-      // Fallback: Create local-only session
-      const newSession = { 
-        id: Date.now(), 
-        title, 
-        messages: [], 
-        timestamp: new Date().toISOString() 
-      };
-      setChatSessions(prev => [newSession, ...prev]);
-      setActiveSessionId(newSession.id);
+      console.error(error);
+      setErrorMessage('Chat konnte nicht erstellt werden.');
     }
   };
 
   const switchSession = async (sessionId) => {
     sessionActionTakenRef.current = true;
+    removeImage();
     setActiveSessionId(sessionId);
     setContextInfo(null);
     setHistorySidebarOpen(false);
-    
+
     // Load messages for this session if not already loaded
     const session = chatSessions.find(s => s.id === sessionId);
     if (session && (!session.messages || session.messages.length === 0)) {
       try {
         const messages = await getSessionMessages(sessionId);
         setChatSessions(prev => prev.map(s => 
-          s.id === sessionId ? { ...s, messages } : s
+          s.id === sessionId && !s.messages.length ? { ...s, messages } : s
         ));
       } catch (error) {
         console.error('Failed to load messages:', error);
       }
-    }
-  };
-
-  // Toggles one <tasks> checklist item's done-state on a persisted assistant
-  // message and saves it, so the check survives navigating away and back
-  // (previously the checklist was display-only and lived only in this
-  // session's React state). Optimistic local update first, since the
-  // model's own initial done/undone marks already showed as unresponsive
-  // input before this - a round-trip-before-feedback toggle would feel the
-  // same way.
-  const handleTaskToggle = async (messageId, itemId, done) => {
-    setChatSessions(prev => prev.map(session => {
-      if (session.id !== activeSessionId) return session;
-      return {
-        ...session,
-        messages: session.messages.map(m =>
-          m.id === messageId && m.tasks
-            ? { ...m, tasks: m.tasks.map(t => (t.id === itemId ? { ...t, done } : t)) }
-            : m
-        )
-      };
-    }));
-
-    try {
-      await updateMessageTaskItem(messageId, itemId, done);
-    } catch (error) {
-      console.error('Failed to save task toggle:', error);
-      // Revert on failure - the server never saw the change.
-      setChatSessions(prev => prev.map(session => {
-        if (session.id !== activeSessionId) return session;
-        return {
-          ...session,
-          messages: session.messages.map(m =>
-            m.id === messageId && m.tasks
-              ? { ...m, tasks: m.tasks.map(t => (t.id === itemId ? { ...t, done: !done } : t)) }
-              : m
-          )
-        };
-      }));
     }
   };
 
@@ -1132,8 +866,9 @@ function Chat() {
             ➕
           </button>
         </div>
+        <HistoryFilter history={history} />
         <div className="history-list">
-          {chatSessions.map(session => {
+          {history.visible.map(session => {
             const hasMessages = session.messageCount > 0 || (session.messages && session.messages.length > 0);
             const messageCount = session.messageCount || session.messages?.length || 0;
             
@@ -1141,7 +876,7 @@ function Chat() {
               <div 
                 key={session.id}
                 className={`history-item ${session.id === activeSessionId ? 'active' : ''}`}
-                onClick={() => switchSession(session.id)}
+                onClick={() => { scroll.find(session.id, history.query); switchSession(session.id); }}
               >
                 <div className="history-item-header">
                   <div className="history-item-title">{session.title}</div>
@@ -1155,6 +890,7 @@ function Chat() {
                   </span>
                 </div>
                 
+                <SessionButtons history={history} id={session.id} />
                 {hasMessages ? (
                   <>
                     {session.lastMessage && (
@@ -1183,7 +919,7 @@ function Chat() {
           <div className="chat-title">
             <h2><img src={liaraLogo} alt="LIARA" className="chat-title-logo" /> {activeSession?.title || 'Chat mit Liara'}</h2>
           {currentMood && (
-            <span className="chat-mood-indicator">Mood: {currentMood}</span>
+            <span className="chat-mood-indicator">LIARA · {moodLabel(currentMood)}</span>
           )}
         </div>
         <div className="chat-controls">
@@ -1251,7 +987,7 @@ function Chat() {
         </div>
       )}
 
-      <div className="chat-messages">
+      <div className="chat-messages" {...scroll.feedProps}>
         {messages.length === 0 && (
           <div className="chat-empty">
             <div className="empty-icon">💬</div>
@@ -1269,7 +1005,7 @@ function Chat() {
         )}
 
         {messages.map((msg, index) => (
-          <div key={index} className={`message-bubble message-${msg.role}`}>
+          <div key={activeSessionId + ':' + index} data-turn={index} className={`message-bubble message-${msg.role}`}>
             <div className="bubble-avatar">
               {msg.role === 'user' ? '👤' : msg.role === 'assistant' ? (
                 <img src={liaraLogo} alt="LIARA" className="bubble-avatar-logo" />
@@ -1299,13 +1035,13 @@ function Chat() {
               </div>
 
               {/* Action Result Badge */}
-              {msg.actionResult && (
+              {msg.actionResult && !msg.actionResult.needs_clarification && (
                 <div className={`action-result ${msg.actionResult.success ? 'success' : 'error'}`}>
                   <span className="action-icon">
                     {msg.actionResult.success ? '✅' : '❌'}
                   </span>
                   <span className="action-message">
-                    {msg.actionResult.message}
+                    {msg.actionResult.message?.replace(/^[✅❌]\s*/u, '')}
                   </span>
                 </div>
               )}
@@ -1376,18 +1112,12 @@ function Chat() {
                 <WorkspaceArtifactsBlock artifacts={msg.workspaceArtifacts} />
               )}
               {msg.role === 'assistant' && (
-                <TaskListBlock
-                  tasks={msg.tasks}
-                  onToggle={
-                    typeof msg.id === 'number'
-                      ? (itemId, done) => handleTaskToggle(msg.id, itemId, done)
-                      : undefined
-                  }
-                />
+                <Checklist msg={msg} toggle={handleTaskToggle} />
               )}
               {!msg.actionResult?.success && (
                 <div className="bubble-text">
-                  <MarkdownMessage content={msg.content} sessionId={activeSessionId} />
+                  <Answer content={msg.content} sessionId={activeSessionId}
+                    collapse={msg.role === 'assistant' && !(generating && index === messages.length - 1)} />
                 </div>
               )}
               {/* Persistent "still working" cue for whichever message is
@@ -1409,9 +1139,12 @@ function Chat() {
                   Ich warte noch, du kannst aber auch abbrechen und es später erneut versuchen.
                 </div>
               )}
+              <MessageActions messages={messages} index={index} sessionId={activeSessionId}
+                draft={message} edit={setMessage} input={textareaRef}
+                busy={generating || loading || !!selectedImage} send={handleSubmit} />
               <ChatBubbleFooter
-                model={msg.model}
-                mood={msg.mood}
+                model={msg.role === 'assistant' ? msg.model : null}
+                mood={msg.role === 'assistant' ? msg.mood : null}
                 tokens={msg.tokens}
                 content={msg.content}
                 thinking={msg.thinking}
@@ -1452,12 +1185,13 @@ function Chat() {
           </div>
         )}
 
-        <div ref={messagesEndRef} />
+
       </div>
 
+      <JumpToEnd scroll={scroll} />
       <form onSubmit={handleSubmit} className="chat-input-form">
         {/* Live-Sentiment-Badge */}
-        {liveSentiment && (
+        {liveSentiment && liveSentiment.category !== 'neutral' && (
           <div className="sentiment-container">
             <SentimentBadge sentiment={liveSentiment} />
           </div>
@@ -1562,26 +1296,20 @@ function Chat() {
             📎
           </button>
 
-          <textarea
+          <textarea ref={textareaRef}
             value={message}
-            onChange={(e) => {
-              setMessage(e.target.value);
-              // Live-Sentiment-Analyse mit Debounce
-              analyzeSentimentDebounced(e.target.value, (sentiment) => {
-                setLiveSentiment(sentiment);
-              }, 800);  // 800ms Debounce
-            }}
+            onChange={e => setMessage(e.target.value)}
             onKeyPress={handleKeyPress}
             onPaste={handlePaste}
             placeholder={selectedImage ? "Beschreibe das Bild oder stelle eine Frage..." : "Schreibe eine Nachricht... (Enter zum Senden, Shift+Enter für neue Zeile, Bild einfügen mit Strg+V)"}
-            disabled={loading}
+            disabled={!activeSessionId || (loading && !generating)}
             className="chat-input"
             rows="1"
           />
 
-          {loading ? (
+          {generating || loading ? (
             <button 
-              type="button"
+              key="stop" type="button"
               onClick={handleStop}
               className="chat-stop"
               title="Anfrage abbrechen"
@@ -1611,8 +1339,8 @@ function Chat() {
             </div>
           ) : (
             <button 
-              type="submit" 
-              disabled={!message.trim()} 
+              key="send" type="submit"
+              disabled={!activeSessionId || !message.trim()}
               className="chat-submit"
               title="Senden"
             >

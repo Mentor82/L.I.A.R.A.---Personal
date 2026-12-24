@@ -17,7 +17,8 @@ import requests
 import httpx
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from uuid import UUID
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
@@ -27,8 +28,15 @@ from core.mirko_logger import get_mirko_logger, should_log_for_user
 from api.models.base_models import User
 from api.models.mood_state import MoodHistoryEntry
 from liara_engine.actions.action_executor import ActionExecutor
+from liara_engine.actions.local_reply import local_reply
+from services.meeting_clarification import needs_meeting_clarification
 from liara_engine.actions.intent_detector import get_intent_detector
+from liara_engine.actions.note_intent import note_intent
+from liara_engine.actions.task_intent import task_intent
+from liara_engine.nlp.task_continuation import is_text_resume
+from services.chat_reads import read_plan
 from liara_engine.nlp.sentiment_analyzer import get_sentiment_analyzer
+from liara_engine.nlp.short_cues import needs_cue_context
 from liara_engine.memory.mood_system import MoodSystem
 from services.config_service import get_config_service
 from services.embedding_service import get_embedding_service
@@ -38,10 +46,14 @@ from services.neo4j_service import get_neo4j_service
 from services.ollama_capabilities import get_model_num_predict
 from services.redis_service import get_redis_service
 from services.thinking_splitter import ThinkingSplitter
+from services.cluster_info import CHAT_TASKS, cluster_configured
+from services.linep_provider import get_linep_provider, LinepOutputLimitError, LinepUnavailableError
 from services.user_preferences_service import get_user_preferences
 
 # Modular Chat Stream Stages (Issue #23)
 from services.chat_stream.lock_guard import (
+    ChatStreamResponse,
+    reserve_chat_turn,
     SessionLockError,
     SessionLockTimeoutError,
     SessionLockUnavailableError,
@@ -61,6 +73,7 @@ from services.chat_stream.lock_guard import (
 from services.chat_stream.prompt_stage import (
     SEARCH_INTENTS,
     HISTORY_TURNS_LIMIT,
+    load_canonical_history,
     get_location_context,
     perform_web_search,
     _build_agent_step_label,
@@ -75,11 +88,15 @@ router = APIRouter(prefix="/chat", tags=["Chat Streaming"])
 class StreamChatRequest(BaseModel):
     """Request für Streaming Chat."""
     message: str
-    model: Optional[str] = "llama3.2:3b"
+    model: Optional[str] = None
     temperature: float = 0.7
     context: Optional[str] = None
     max_tokens: Optional[int] = 2000
     session_id: Optional[int] = None
+    turn_id: Optional[UUID] = None
+    reply_to_id: Optional[int] = None
+    partial_reply: Optional[str] = Field(None, max_length=65536)
+    reply_prompt_id: Optional[int] = None
     images: Optional[List[str]] = None
 
 
@@ -97,13 +114,24 @@ class ChatError(BaseModel):
     suggestion: Optional[str] = None
 
 
-@router.post("/stream")
+def reserve_stream_turn(
+    request: StreamChatRequest,
+    current_user: User = Depends(require_active_user),
+    db: Session = Depends(get_db),
+):
+    with reserve_chat_turn(request, current_user.id, db):
+        yield
+
+
+@router.post("/stream", dependencies=[Depends(reserve_stream_turn)])
 async def stream_chat(
     request: StreamChatRequest,
     current_user: User = Depends(require_active_user),
     db: Session = Depends(get_db)
 ):
     """🌊 Streaming Chat mit Server-Sent Events + 4D Memory + Tool Integration."""
+    if cluster_configured() and request.model and request.model not in CHAT_TASKS:
+        raise HTTPException(status_code=400, detail="Dieses Modell ist im Cluster-Chat nicht freigegeben.")
     if should_log_for_user(current_user.username):
         mlogger.log_request_start(
             user_id=current_user.id,
@@ -114,7 +142,18 @@ async def stream_chat(
 
     user_prefs = get_user_preferences(db, current_user.id)
 
-    if request.session_id and user_prefs['memory_enabled']:
+    # A scoped request (even one starting with "Okay") is not a rating.
+    direct = local_reply(request.message)
+    if not direct and request.session_id and needs_cue_context(request.message):
+        # Resolve context before recording a rating or starting any tools.
+        previous = load_canonical_history(db, request.session_id, user_id=current_user.id, limit=1)
+        direct = local_reply(request.message, history=previous)
+    meeting_clock = (
+        not (direct or request.context or request.images) and request.reply_to_id is None
+        and request.reply_prompt_id is None and request.partial_reply is None
+        and needs_meeting_clarification(request.message)
+    )
+    if not (direct or meeting_clock) and request.session_id and user_prefs['memory_enabled']:
         try:
             neo4j_outcome = get_neo4j_service()
             last_assistant_id = neo4j_outcome.get_last_assistant_message_id(current_user.id, request.session_id)
@@ -148,12 +187,14 @@ async def stream_chat(
     action_intent = None
     action_result = None
 
-    if needs_web_search:
+    skip_actions = direct or meeting_clock or is_text_resume(request.message) or read_plan(request.message, request.images)
+    if not skip_actions and needs_web_search:
         search_intent = get_embedding_service().detect_intent(request.message)
 
-    if needs_action_check:
-        intent_detector = get_intent_detector()
-        action_intent = intent_detector.detect(request.message)
+    if not skip_actions and (needs_action_check or note_intent(request.message)):
+        action_intent = get_intent_detector().detect(request.message)
+    elif not skip_actions:
+        action_intent = task_intent(request.message)
 
     if action_intent:
         executor = ActionExecutor(db)
@@ -174,20 +215,22 @@ async def stream_chat(
                 action_result = await executor.execute_create_note(details)
         elif action_intent.startswith('list_'):
             if action_intent == 'list_tasks':
-                action_result = await executor.execute_list_tasks(current_user.id)
+                action_result = await executor.execute_list_tasks(current_user.id, request.message)
             elif action_intent == 'list_events':
                 action_result = await executor.execute_list_events(current_user.id)
             elif action_intent == 'list_notes':
-                action_result = await executor.execute_list_notes(current_user.id)
+                action_result = await executor.execute_list_notes(current_user.id, request.message)
 
     enhanced_context = request.context or ""
-    location_context = get_location_context(db, current_user.id)
+    location_context = None if direct or meeting_clock else get_location_context(db, current_user.id)
     if location_context:
         enhanced_context += location_context
 
+    concept_calls = 0
     relevant_concepts = None
-    if user_prefs['memory_enabled']:
+    if not (direct or meeting_clock) and user_prefs['memory_enabled']:
         try:
+            concept_calls += 1
             relevant_concepts = get_relevant_context(user_id=current_user.id, query_text=request.message, limit=5)
 
             # Trigger b (siehe memory_verification.py): der Nutzer widerspricht
@@ -215,6 +258,7 @@ async def stream_chat(
                 # reversibel), während ein verpasster echter Widerspruch die
                 # Poisoning-Lücke, die dieses ganze System schließen soll,
                 # einfach offen lässt.
+                concept_calls += 1
                 correction_candidates = get_relevant_context(
                     user_id=current_user.id, query_text=request.message, limit=5, min_similarity=0.5
                 )
@@ -309,7 +353,7 @@ async def stream_chat(
         else:
             session_id = request.session_id
 
-    return StreamingResponse(
+    return ChatStreamResponse(
         _with_sse_keepalive(stream_ollama_response(
             message=request.message,
             model=request.model,
@@ -321,13 +365,21 @@ async def stream_chat(
             web_search_risk_score=web_search_risk_score,
             action_result=action_result,
             memory_context=relevant_concepts,
+            shadow_concept_calls=concept_calls,
+            meeting_clock=meeting_clock,
+            shadow_plain_chat=bool(session_id and session_id == request.session_id and not (
+                request.context or request.images or used_tools or request.reply_to_id
+                or request.reply_prompt_id or request.partial_reply)),
             conversation_history=None,
             session_id=session_id,
             user_id=current_user.id,
             username=current_user.username,
             personality=user_prefs['personality'],
             custom_instructions=user_prefs['custom_instructions'],
-            user_message_id=None,
+            turn_id=request.turn_id,
+            reply_to_id=request.reply_to_id,
+            partial_reply=request.partial_reply,
+            reply_prompt_id=request.reply_prompt_id,
             memory_enabled=user_prefs['memory_enabled'],
             used_tools=used_tools,
             session_lock=None,
@@ -342,7 +394,7 @@ async def stream_chat(
     )
 
 
-async def stream_guest_response(query: str, model: str = "llama3.2:1b") -> AsyncGenerator[str, None]:
+async def stream_guest_response(query: str, model: Optional[str] = None) -> AsyncGenerator[str, None]:
     """Streaming Response für Guest-Modus."""
     try:
         embedding_service = get_embedding_service()
@@ -379,8 +431,21 @@ Bei Fragen zu Features erkläre, dass erweiterte Funktionen nur für registriert
         if web_search_result:
             context += f"\n\nAktuelle Information:\n{web_search_result}"
 
+        if cluster_configured():
+            messages = [{"role": "system", "content": context},
+                        {"role": "user", "content": query}]
+            async for kind, value in get_linep_provider().chat_stream(
+                model or "task:fast", messages, 300, 0.7, tools=None
+            ):
+                if kind == "tool_call":
+                    raise LinepUnavailableError("Guest chat does not execute model tool calls")
+                if kind in ("content", "thinking"):
+                    yield f"data: {json.dumps({'type': kind, 'text': value})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
         payload = {
-            "model": model,
+            "model": model or "llama3.2:1b",
             "prompt": f"{context}\n\nUser: {query}\nLiara:",
             "stream": True,
             "options": {
@@ -399,6 +464,8 @@ Bei Fragen zu Features erkläre, dass erweiterte Funktionen nur für registriert
                 try:
                     chunk = json.loads(line)
                     if chunk.get('done'):
+                        if chunk.get("done_reason") in ("length", "max_tokens"):
+                            raise LinepOutputLimitError("Ollama output limit reached")
                         leftover_thinking, leftover_content = guest_thinking_splitter.flush()
                         if leftover_thinking:
                             yield f"data: {json.dumps({'type': 'thinking', 'text': leftover_thinking})}\n\n"
@@ -421,6 +488,11 @@ Bei Fragen zu Features erkläre, dass erweiterte Funktionen nur für registriert
                 except json.JSONDecodeError:
                     continue
 
+    except LinepOutputLimitError:
+        error = "Die Antwort wurde am Ausgabelimit abgeschnitten. Du kannst nach einer kurzen Fortsetzung fragen."
+        yield f"data: {json.dumps({'type': 'error', 'error': error})}\n\n"
+    except LinepUnavailableError:
+        yield f"data: {json.dumps({'type': 'error', 'error': 'Die KI-Anfrage konnte über den Cluster nicht abgeschlossen werden.'})}\n\n"
     except requests.Timeout:
         yield f"data: {json.dumps({'type': 'error', 'error': 'Timeout - Anfrage dauerte zu lange'})}\n\n"
     except Exception as e:

@@ -1,0 +1,691 @@
+/* Split editor - .workspace-body's second grid column holds this row, which
+   lays out one (normal) or two (split) .workspace-main panes side by side. */
+/* Wraps .workspace-editor-row + the optional interactive shell panel below
+   it - lets the shell dock underneath the editor (normal IDE convention)
+   inside the SAME grid column, instead of competing with Agent-Chat/Agent
+   Hub for the right-hand column. */
+.workspace-editor-column {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workspace-editor-row {
+  display: flex;
+  gap: 1rem;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+
+.workspace-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  border-top: 2px solid transparent;
+  transition: border-color 0.15s ease;
+}
+
+/* Only meaningful once split (two panes exist) - not rendered at all in the
+   single-pane case, so it adds no visual weight normally. */
+.workspace-main.active-pane {
+  border-top-color: var(--color-purple);
+}
+
+.workspace-split-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--ws-ui-font-size-sm);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-faint);
+  font-weight: 600;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.workspace-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.workspace-tab {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: 6px 6px 0 0;
+  border: 1px solid var(--color-border);
+  border-bottom: none;
+  background: var(--bg-muted);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  font-size: var(--ws-ui-font-size);
+  transition: all 0.2s ease;
+}
+
+.workspace-tab:hover {
+  color: var(--color-text);
+  background: var(--bg-card);
+}
+
+.workspace-tab.active {
+  background: var(--bg-card);
+  color: var(--color-text);
+  border-color: rgba(159, 122, 234, 0.5);
+}
+
+.workspace-tab-close {
+  opacity: 0.6;
+}
+
+.workspace-tab-close:hover {
+  opacity: 1;
+}
+
+.workspace-toolbar {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+}
+
+.workspace-runtime-select {
+  padding: 0.3rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: var(--bg-hover);
+  color: var(--color-text);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  transition: all 0.2s ease;
+}
+
+.workspace-runtime-select:hover {
+  background: var(--bg-active);
+  border-color: rgba(159, 122, 234, 0.5);
+}
+
+.workspace-btn-primary,
+.workspace-btn-secondary {
+  padding: 0.3rem 0.75rem;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.78rem;
+  font-weight: 600;
+  transition: all 0.2s ease;
+  border: none;
+}
+
+.workspace-btn-primary {
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  color: #fff;
+}
+
+.workspace-btn-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(102, 126, 234, 0.4);
+}
+
+.workspace-btn-secondary {
+  background: var(--bg-hover);
+  color: var(--color-text);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.workspace-btn-secondary:hover:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.workspace-btn-primary:disabled,
+.workspace-btn-secondary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* flex: 1 + min-height: 0 lets this fill whatever vertical space the tab
+   strip/toolbar/terminal panel don't need, instead of the old fixed 360px -
+   the CodeMirror height="100%" prop (see WorkspacePage.jsx) then resolves
+   against this. A real IDE's editor dominates the window; a fixed small box
+   didn't. */
+/* Right-hand agent chat panel scaffold - a third grid column (see
+   .workspace-body.agent-open above), same card language as the Explorer
+   sidebar. Not wired to a backend yet (see AgentChatPanel in
+   WorkspacePage.jsx) - the input row is deliberately disabled rather than
+   silently doing nothing. */
+.workspace-agent-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-muted);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.workspace-agent-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem 1rem;
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--color-border);
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--color-text);
+  gap: 0.5rem;
+}
+
+.workspace-agent-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.workspace-agent-model-select {
+  min-width: 0;
+  max-width: 150px;
+  padding: 0.3rem 0.4rem;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: var(--bg-card);
+  color: var(--color-text);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.workspace-agent-model-select:hover {
+  border-color: rgba(159, 122, 234, 0.4);
+}
+
+.workspace-agent-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Once there are messages, .workspace-agent-body switches from centering
+   the empty-state card to a normal top-to-bottom scrolling list. */
+.workspace-agent-body:has(.workspace-agent-messages) {
+  align-items: stretch;
+  justify-content: flex-start;
+  padding: 0.85rem;
+}
+
+.workspace-agent-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  width: 100%;
+}
+
+.workspace-agent-message {
+  max-width: 92%;
+  padding: 0.55rem 0.75rem;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.workspace-agent-message.user {
+  align-self: flex-end;
+  background: var(--bg-purple-muted);
+  border: 1px solid rgba(159, 122, 234, 0.35);
+  color: var(--color-text);
+  white-space: pre-wrap;
+}
+
+.workspace-agent-message.assistant {
+  align-self: flex-start;
+  background: var(--bg-card);
+  border: 1px solid var(--color-border);
+  color: var(--color-text);
+}
+
+.workspace-agent-message.assistant p {
+  margin: 0 0 0.5rem;
+}
+
+.workspace-agent-message.assistant p:last-child {
+  margin-bottom: 0;
+}
+
+/* MarkdownMessage's .markdown-table is width: 100% (fine in the wide main
+   chat) - at this panel's ~320px it just forces every cell to wrap word by
+   word instead of scrolling. Its .table-wrapper already has overflow-x:
+   auto (MarkdownMessage.css) - sizing the table to its content instead
+   lets that scroll horizontally as intended. */
+.workspace-agent-message.assistant .markdown-table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.workspace-agent-typing {
+  color: var(--color-text-faint);
+  font-style: italic;
+}
+
+.workspace-agent-error {
+  margin: 0 0.75rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.8rem;
+  flex-shrink: 0;
+}
+
+.workspace-agent-input-row {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border-top: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.workspace-agent-input-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.5rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: var(--bg-card);
+  color: var(--color-text);
+  font-size: 0.85rem;
+}
+
+.workspace-agent-input-row input:disabled,
+.workspace-agent-input-row button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.workspace-editor-wrapper {
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* @uiw/react-codemirror's `height="100%"` prop only generates a CodeMirror
+   theme CSS rule (`.cm-editor { height: 100% }`) - a plain percentage that
+   hits the exact same non-definite-containing-block problem .workspace-page
+   itself had (see the comment there), one level deeper: its direct wrapper
+   (`.cm-theme-dark`/`.cm-theme-light`, added by the library) doesn't grow on
+   its own, and neither does `.cm-editor` under it. Forcing both onto the
+   same flex: 1 chain the rest of this pane already uses sidesteps that
+   entirely, the same fix applied one level down. `.cm-editor` already sets
+   its own `display: flex; flex-direction: column` (CodeMirror's own
+   internal layout for the gutter/content row) - min-height: 0 keeps that
+   from re-tripping the same issue for the line content underneath. */
+.workspace-editor-wrapper > div {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-editor-wrapper .cm-editor {
+  flex: 1;
+  min-height: 0;
+}
+
+/* Terminal execution panel - a persistent scrollback of every run in this
+   pane (not a real shell, just a UX upgrade over the old single-result
+   view; underlying execution is still the same sandboxed codeExecAPI.run()). */
+.workspace-terminal {
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--bg-muted);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.workspace-terminal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 0.75rem;
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.workspace-terminal-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: none;
+  border: none;
+  color: var(--color-text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.workspace-terminal-body {
+  padding: 0.75rem;
+  overflow-y: auto;
+  max-height: 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.workspace-terminal-entry {
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+  padding-top: 0.6rem;
+}
+
+.workspace-terminal-entry:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.workspace-terminal-prompt {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  font-family: var(--ws-mono-font);
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  margin-bottom: 0.4rem;
+}
+
+.workspace-terminal-prompt-symbol {
+  color: var(--color-purple);
+  font-weight: 700;
+}
+
+.workspace-terminal-timestamp {
+  margin-left: auto;
+  color: var(--color-text-faint);
+  font-size: 0.7rem;
+}
+
+.workspace-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay-dark);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 200;
+  animation: workspaceFadeIn 0.2s ease;
+}
+
+@keyframes workspaceFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.workspace-modal {
+  background: var(--color-bg-alt);
+  border: 1px solid rgba(159, 122, 234, 0.3);
+  border-radius: 16px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  padding: 1.5rem;
+  min-width: 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  animation: workspaceSlideUp 0.3s ease;
+}
+
+@keyframes workspaceSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(20px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.workspace-modal h3 {
+  margin: 0;
+  font-size: 1.15rem;
+  color: var(--color-text);
+}
+
+.workspace-modal input {
+  padding: 0.6rem 0.8rem;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: var(--bg-card);
+  color: var(--color-text);
+  font-size: 0.95rem;
+}
+
+.workspace-modal input:focus {
+  outline: none;
+  border-color: var(--color-purple);
+  background: var(--bg-active);
+}
+
+.workspace-modal-error {
+  color: #ff8080;
+  font-size: 0.8rem;
+  margin: 0;
+}
+
+.workspace-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6rem;
+}
+
+.workspace-modal-actions button,
+.workspace-bulk-actions button {
+  padding: 0.5rem 1.1rem;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  border: none;
+}
+
+.workspace-modal-actions button.workspace-btn-secondary {
+  padding: 0.5rem 1.1rem;
+}
+
+/* .primary/.danger apply page-wide (not just inside modals) so the bulk
+   Annehmen/Ablehnen buttons in the proposals header share the same
+   confirm/destructive color language as the per-proposal/modal ones. */
+.workspace-page button.primary {
+  background: var(--color-success);
+  color: #fff;
+}
+
+.workspace-page button.primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(16, 185, 129, 0.4);
+}
+
+.workspace-page button.danger {
+  background: var(--color-danger);
+  color: #fff;
+}
+
+.workspace-page button.danger:hover:not(:disabled) {
+  background: var(--color-danger);
+  filter: brightness(0.9);
+}
+
+@media (max-width: 900px) {
+  .workspace-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--mobile-spacing);
+    padding: var(--mobile-padding);
+  }
+
+  .workspace-header-right {
+    flex-wrap: wrap;
+  }
+
+  .workspace-session-select {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .workspace-body {
+    grid-template-columns: 1fr;
+    padding: var(--mobile-padding);
+  }
+
+  .workspace-sidebar {
+    max-height: 220px;
+  }
+
+  /* Side-by-side split panes don't fit a narrow screen - stack instead. */
+  .workspace-editor-row {
+    flex-direction: column;
+  }
+}
+
+/* Agent Hub Toggle Button */
+.workspace-agent-hub-btn {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.3rem 0.65rem;
+  background: var(--bg-card);
+  border: 1px solid rgba(121, 40, 202, 0.4);
+  border-radius: 6px;
+  color: var(--color-text);
+  font-size: var(--ws-ui-font-size);
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.workspace-agent-hub-btn:hover {
+  background: var(--bg-active);
+  border-color: #9f7aea;
+  box-shadow: 0 0 12px rgba(159, 122, 234, 0.3);
+  transform: translateY(-1px);
+}
+
+.workspace-agent-hub-btn.active {
+  background: var(--accent-gradient, linear-gradient(135deg, #7928ca 0%, #ff0080 100%));
+  color: #fff;
+  border-color: transparent;
+  box-shadow: 0 2px 10px rgba(121, 40, 202, 0.4);
+}
+
+/* IDE Status Bar */
+.workspace-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.2rem 0.75rem;
+  background: var(--bg-input);
+  border-top: 1px solid var(--color-border);
+  font-size: var(--ws-ui-font-size-sm);
+  color: var(--color-text-muted);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.status-bar-left,
+.status-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.status-item { display: flex; align-items: center; gap: 0.35rem; }
+.status-item.session-tag { color: #a0aec0; font-weight: 500; }
+.status-item.file-tag { color: var(--color-text); font-weight: 500; }
+.status-item.proposals-tag { color: #f6ad55; font-weight: 600; }
+.status-item.env-tag { color: #68d391; font-family: var(--ws-mono-font); }
+.status-item.terminal-tag {
+  background: transparent; border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 4px;
+  color: var(--color-text); font-size: var(--ws-ui-font-size-sm); padding: 0.15rem 0.45rem; cursor: pointer; transition: all 0.2s ease;
+}
+.status-item.terminal-tag:hover { background: rgba(255, 255, 255, 0.08); border-color: rgba(0, 229, 255, 0.4); }
+.status-item.terminal-tag.active { background: rgba(0, 229, 255, 0.15); border-color: #00e5ff; color: #00e5ff; }
+.status-item.agent-tag {
+  background: transparent; border: 1px solid rgba(0, 229, 255, 0.3); border-radius: 4px;
+  color: #00e5ff; font-size: var(--ws-ui-font-size-sm); padding: 0.15rem 0.45rem; cursor: pointer; transition: all 0.2s ease;
+}
+.status-item.agent-tag:hover { background: rgba(0, 229, 255, 0.1); }
+.status-item.agent-tag.active { background: rgba(0, 229, 255, 0.2); border-color: #00e5ff; box-shadow: 0 0 8px rgba(0, 229, 255, 0.3); }
+.workspace-file-icon { margin-right: 0.4rem; font-size: 0.85rem; opacity: 0.85; }
+
+/* Explorer right-click context menu - fixed-position (viewport coordinates
+   set inline via style={{left, top}} in WorkspacePage.jsx), same card
+   language as .workspace-packages-popover but laid out as a vertical list
+   of full-width action rows, the standard native-context-menu shape. */
+.workspace-context-menu {
+  position: fixed;
+  z-index: var(--z-dropdown, 100);
+  min-width: 190px;
+  background: var(--color-bg-alt);
+  border: 1px solid rgba(159, 122, 234, 0.3);
+  border-radius: 8px;
+  box-shadow: var(--shadow-soft);
+  padding: 0.3rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+}
+
+.workspace-context-menu button {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  background: none;
+  border: none;
+  border-radius: 5px;
+  padding: 0.4rem 0.55rem;
+  font-size: var(--ws-ui-font-size);
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.workspace-context-menu button:hover {
+  background: var(--bg-hover);
+}
+
+/* background: transparent overrides .workspace-page button.danger's own
+   solid red background (meant for confirm-delete modal buttons) - without
+   it, this button inherited that solid red background while this rule only
+   changed the text to the same red, rendering as invisible text on a solid
+   red bar. */
+.workspace-context-menu button.danger {
+  color: var(--color-danger);
+  background: transparent;
+}
+
+.workspace-context-menu button.danger:hover {
+  background: var(--bg-danger-subtle);
+}
+
+.workspace-context-menu-divider {
+  height: 1px;
+  margin: 0.25rem 0.2rem;
+  background: var(--color-border);
+}

@@ -1,16 +1,16 @@
 # 🎭 Mood System - Dynamische Stimmungsanpassung
 
-**Version:** 1.2  
-**Erstellt:** 2025-12-03  
-**Status:** ✅ Produktiv
+## Übersicht
 
----
+Die Anzeige am Eingabefeld schätzt den Ton des Entwurfs. Im Kopfbereich des Chats und im Verlauf steht LIARAs gewählter Antwortstil. Die Regeln können Ironie und Mehrdeutigkeit nur teilweise erkennen. Aus einem Stimmungssignal folgt keine Erlaubnis für Aktionen.
 
-## 📋 Übersicht
+Bei einer Eingabepause von 800 ms sendet der Chat den aktuellen Entwurf zur Analyse an den Server. Leere Eingaben und Texte über 5000 Zeichen überspringt er. Bei weiteren Eingaben oder beim Senden bricht der Client die Vorschau ab und verwirft veraltete Antworten. Der Analyzer speichert keine Entwürfe. Der frühere Endpunkt `/sentiment/history` liefert für ältere Clients eine leere Liste.
 
-Das Mood-System ermöglicht Liara, ihre Persönlichkeits-Traits dynamisch basierend auf User-Interaktionen anzupassen. Dies sorgt für kontextbewusste und empathische Kommunikation.
+### Bezug und Gesprächskontext
 
----
+„Ich bin genervt, aber nicht von dir“ benennt Ärger und schließt LIARA als Adressatin aus. Die Anzeige trennt das von direkter Kritik. Bei einem isolierten 😡 bleibt der Bezug offen. Der Textton kann negativ sein, während LIARA neutral reagiert. Das Emoji allein begründet weder Stress noch eine Freigabe.
+
+Bei mehrdeutigen Formulierungen wie „Du spinnst 😂“ berücksichtigt der Chat die letzten beiden Beiträge des aktuellen Austauschs im selben Konto und Chat. Ein vorheriger Scherz erlaubt einen lockeren Ton. Nach einem Hinweis auf Datenverlust reagiert LIARA ruhig und sachlich. Ohne erkennbaren Bezug bleibt der Stil neutral. Bei einer alleinstehenden Neckerei prüft LIARA vor der Ausgabe, ob die Antwort zum Kontext passt. Deutet sie die Neckerei nach einem Witz als Lob oder Beleidigung, ersetzt LIARA sie durch eine kurze selbstironische Antwort. Fehlt bei geschildertem Datenverlust die konkrete Rückfrage, fragt LIARA nach fehlenden Dateien und einer intakten Sicherung. Die Vorschau im Entwurf hat keinen Zugriff auf den Chatverlauf. Die Regeln erkennen ausgewählte Formulierungen und können Ironie oder indirekte Bezüge übersehen.
 
 ## 🎨 Verfügbare Moods
 
@@ -94,39 +94,20 @@ Das Mood-System ermöglicht Liara, ihre Persönlichkeits-Traits dynamisch basier
 
 ## 🔍 Automatische Mood-Detection
 
-### Interaktions-Typen
+Explizite Stilwünsche haben Vorrang. Die Erkennung berücksichtigt unter anderem Verneinungen, Zitate, einzelne Emojis und den Unterschied zwischen einer Bitte um Hilfe und einem abgeschlossenen Auftrag. Ohne klares Signal wählt sie eine ausgewogene Antwort.
 
-Das System erkennt automatisch folgende Interaktions-Typen:
-
-#### 1. TASK_COMPLETED
-**Keywords:** erledigt, fertig, done, geschafft, abgeschlossen  
-**Mood-Wechsel:** → Energetic ⚡
-
-#### 2. STRESSED_USER
-**Keywords:** gestresst, stress, überforderung, zu viel, schaffe es nicht  
-**Mood-Wechsel:** → Supportive 💜
-
-#### 3. CASUAL_CHAT
-**Keywords:** Default bei lockeren Gesprächen  
-**Mood-Wechsel:** → Playful 🎨
-
-#### 4. WORK_FOCUSED
-**Keywords:** meeting, deadline, projekt, code, review  
-**Mood-Wechsel:** → Focused 🎯
-
-#### 5. SEEKING_HELP
-**Keywords:** hilfe, help, wie kann ich, unterstützung, problem  
-**Mood-Wechsel:** → Supportive 💜
-
-#### 6. POSITIVE_FEEDBACK
-**Keywords:** danke, super, perfekt, gut, toll  
-**Mood-Wechsel:** → Energetic ⚡
-
-#### 7. NEGATIVE_FEEDBACK
-**Keywords:** schlecht, nicht gut, fehler, problem  
-**Mood-Wechsel:** → Calm 🌙
-
----
+| Beispiel | Interaktion | Antwortstil |
+| --- | --- | --- |
+| Bitte sachlich bleiben 😉 | request_factual | focused |
+| Keine Witze, bitte | request_calm | calm |
+| Ich bin überfordert | stressed_user | supportive |
+| Hilf mir beim Code | seeking_help | supportive |
+| Das war nicht gut | negative_feedback | calm |
+| Danke! | positive_feedback | energetic |
+| Projekt abgeschlossen | task_completed | energetic |
+| Prüfe den Code | work_focused | focused |
+| Hallo | casual_chat | playful |
+| Wie spät ist es? | neutral | neutral |
 
 ## 💻 API Endpoints
 
@@ -188,6 +169,7 @@ Erkenne Interaktions-Typ aus Message
 {
     "message": "Ich bin total gestresst...",
     "detected_interaction": "stressed_user",
+    "recommended_mood": "supportive",
     "current_mood": "neutral"
 }
 ```
@@ -243,199 +225,18 @@ Liste alle verfügbaren Moods
 
 ---
 
-## 🔧 Implementation
+## Verlauf und Antwortstil
 
-### Mood System Klasse
+Der persönliche Verlauf liegt pro Benutzer in PostgreSQL. GET /mood/history liefert standardmäßig die zehn neuesten Einträge, maximal 50. Das Dashboard stellt sie chronologisch dar und aktualisiert sie gemeinsam mit dem Status alle zehn Sekunden. POST /mood/reset setzt den Zustand zurück und erhält den Verlauf.
 
-```python
-from liara_engine.memory.mood_system import MoodSystem, MoodState
+Der Streaming-Chat plant den Antwortstil anhand der aktuellen Nachricht. Er verwendet ihn für den Prompt, die Metadaten und die gespeicherte Antwort. Nach einer regulären Antwort oder einer direkten Aktionsbestätigung wird der Zustand aktualisiert. Die Vorschau beim Tippen ändert ihn nicht.
 
-mood_system = MoodSystem()
+Der angemeldete Chat erwartet eine sichtbare Abschlussantwort. Eine erfolgreiche Werkzeugausführung allein genügt dafür nicht. Bleibt die abschließende Antwort leer, fehlt die Abschlussmeldung oder meldet der Anbieter ein erreichtes Ausgabelimit, erzeugt der Stream keinen erfolgreichen Chatabschluss und keinen neuen Stimmungseintrag. Eine schon ausgeführte Aktion kann dennoch wirksam sein. Vor einer Wiederholung das Ergebnis prüfen.
 
-# Mood updaten
-new_mood = mood_system.update_mood(
-    interaction_type=InteractionType.STRESSED_USER,
-    intensity=0.7
-)
+Der Client erzeugt für jede neue Nachricht eine UUID als `turn_id`. Bei erneutem Versand derselben Nachricht müssen Sitzung und UUID gleich bleiben. Die automatische Token-Erneuerung verwendet denselben Request-Body. Das Backend zählt eine solche Nachricht pro Konto und Sitzung höchstens einmal im Stimmungsverlauf. Ohne UUID verwendet der Streaming-Generator die gespeicherte Nachrichten-ID, sofern vorhanden. Bei bestehender Sitzung und UUID weist der angemeldete Streaming-Endpunkt parallele Anfragen mit derselben ID und bereits im Stimmungsverlauf abgeschlossene Nachrichten vor der Aktionsausführung mit HTTP 409 ab. Die Sperre gilt bis zum Streamende, maximal eine Stunde. Ohne Abschluss bleibt eine bereits ausgeführte Aktion möglich. Texte mit einer neuen ID bleiben eigenständige Nachrichten.
 
-# Trait-Modifiers holen
-modifiers = mood_system.get_trait_modifiers()
-# {"warm": 1.0, "playful": 0.4, ...}
+Das Dashboard zeigt den letzten kontoweiten Zustand. Der Chat übernimmt ihn nur, wenn er aus derselben Sitzung stammt. Bei einem Wechsel startet der Antwortkontext neutral, auch bei der Rückkehr aus einem anderen aktiven Chat. Die Abweichung der Intensität vom Referenzwert 0,5 halbiert sich alle sechs Stunden. Nach 24 Stunden gilt der neutrale Ausgangszustand. Die Berechnung beim Lesen erzeugt keine Verlaufseinträge. Vor dem Start des geänderten Backends ist die Alembic-Migration `a12f4ed601ac` erforderlich.
 
-# System-Prompt Modifier
-prompt_mod = mood_system.get_system_prompt_modifier()
-# "Fokussiere dich auf emotionale Unterstützung..."
-```
+Die Intensität steuert die Gewichtung der Stileigenschaften. Ein einzelnes Emoji ohne Text zählt bei einem erkannten Signal mit 0,35, ein normaler Austausch mit 0,5, bestimmte verstärkte Formulierungen mit 0,7 und ein ausdrücklicher Stilwunsch mit 0,8. Wiederholung allein erhöht die Intensität nicht. Das API-Feld confidence ist ein interner Regelwert ohne statistische Kalibrierung.
 
----
-
-### Integration in Chat
-
-**Datei:** `/opt/liara/app/api/routers/chat.py`
-
-```python
-from liara_engine.memory.mood_system import get_mood_system
-
-@router.post("/message")
-def chat_with_liara(request: ChatRequest):
-    # Mood-Detection
-    mood_system = get_mood_system()
-    interaction_type = mood_system.detect_interaction_type(request.message)
-    
-    # Mood updaten
-    mood_system.update_mood(interaction_type, intensity=0.5)
-    
-    # Mood-Modifier in System-Prompt einbauen
-    mood_modifier = mood_system.get_system_prompt_modifier()
-    
-    # Chat mit angepasstem Prompt
-    response = ask_liara(
-        message=request.message,
-        context=f"{request.context}\n\n{mood_modifier}"
-    )
-    
-    return response
-```
-
----
-
-## 📊 Mood-Transitions
-
-### Transition-Logik
-
-**Sanfte Übergänge:**
-- Mood wechselt nicht sofort, sondern graduell
-- Bei wiederholtem gleichen Interaktions-Typ: Intensität erhöht sich
-- Intensität: 0.0 - 1.0
-
-**Beispiel:**
-```
-User: "Ich bin gestresst" 
-→ Supportive (Intensity: 0.5)
-
-User: "Immer noch so viel Stress"
-→ Supportive (Intensity: 0.6) ↑
-
-User: "Danke für die Hilfe!"
-→ Energetic (Intensity: 0.5) (Wechsel)
-```
-
----
-
-## 🎨 Frontend-Integration
-
-### Mood-Anzeige Component
-
-**Datei:** `/opt/liara/frontend/src/components/MoodStatus.jsx`
-
-**Features:**
-- Emoji-Anzeige des aktuellen Moods
-- Intensitäts-Anzeige
-- Trait-Modifiers als Balken-Diagramm
-- Auto-Refresh alle 5 Sekunden
-
-**Mood-Emoji Mapping:**
-```javascript
-const MOOD_EMOJI = {
-    neutral: '😌',
-    energetic: '⚡',
-    calm: '🌙',
-    supportive: '💜',
-    focused: '🎯',
-    playful: '🎨'
-};
-```
-
-**Mood-Farben:**
-```javascript
-const MOOD_COLORS = {
-    neutral: '#9CA3AF',
-    energetic: '#F59E0B',
-    calm: '#3B82F6',
-    supportive: '#8B5CF6',
-    focused: '#10B981',
-    playful: '#EC4899'
-};
-```
-
----
-
-## 📈 Mood-History (Geplant)
-
-**Zukünftige Features:**
-
-### Mood-Tracking über Zeit
-```sql
-CREATE TABLE mood_history (
-    id SERIAL PRIMARY KEY,
-    mood VARCHAR(50) NOT NULL,
-    intensity FLOAT NOT NULL,
-    interaction_type VARCHAR(50),
-    timestamp TIMESTAMP DEFAULT NOW()
-);
-```
-
-### Mood-Statistiken
-- Häufigste Moods pro Tageszeit
-- Durchschnittliche Mood-Dauer
-- Mood-Trigger-Analyse
-
----
-
-## 🧠 System-Prompt Modifiers
-
-Basierend auf aktuellem Mood:
-
-### Neutral
-```
-Verhalte dich ausgewogen und aufmerksam.
-```
-
-### Energetic
-```
-Sei enthusiastisch und motivierend! 
-Zeige Energie und Optimismus.
-```
-
-### Calm
-```
-Sei besonders ruhig und stabilisierend. 
-Sprich langsam und beruhigend.
-```
-
-### Supportive
-```
-Fokussiere dich auf emotionale Unterstützung. 
-Sei besonders empathisch.
-```
-
-### Focused
-```
-Sei konzentriert und analytisch. 
-Minimiere Ablenkungen.
-```
-
-### Playful
-```
-Sei humorvoll und kreativ. 
-Zeige mehr Verspieltheit.
-```
-
----
-
-## ✅ Status
-
-**Aktueller Stand:**
-- ✅ 6 Mood-States implementiert
-- ✅ Automatische Mood-Detection
-- ✅ Trait-Modifiers dynamisch
-- ✅ API Endpoints komplett
-- ✅ Chat-Integration aktiv
-- ✅ Frontend-Component fertig
-- ✅ Auto-Refresh alle 5s
-
-**Geplant:**
-- [ ] Mood-History Tracking
-- [ ] Mood-Statistiken
-- [ ] Personalisierte Mood-Schwellwerte
-- [ ] Mood-Vorhersage basierend auf Tageszeit
+Die Zuordnungen und Prompttexte stehen in [mood_system.py](../app/liara_engine/memory/mood_system.py). Beispiele und Grenzfälle stehen in [test_mood_detection.py](../app/tests/test_mood_detection.py).

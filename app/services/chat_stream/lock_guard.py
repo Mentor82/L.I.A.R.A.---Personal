@@ -6,10 +6,15 @@ zero-lag lease loss racing, and SSE keep-alive pulse generator.
 """
 
 import sys
+from contextlib import contextmanager
 import asyncio
 import logging
 from typing import Optional
 
+from anyio import CancelScope
+from fastapi import HTTPException
+from fastapi.responses import StreamingResponse
+from api.models.mood_state import MoodHistoryEntry
 from services.redis_service import get_redis_service
 
 logger = logging.getLogger(__name__)
@@ -45,6 +50,34 @@ def _resolve_redis_service():
     if mod and hasattr(mod, "get_redis_service"):
         return mod.get_redis_service()
     return get_redis_service()
+
+
+@contextmanager
+def reserve_chat_turn(request, user_id, db):
+    """Reject concurrent and completed retries before actions or message inserts."""
+    if request.turn_id is None or request.session_id is None:
+        yield
+        return
+
+    # Independent of the generation lock: the router can run actions before
+    # the generator starts. FastAPI holds this dependency until the SSE closes.
+    key = f"chat_turn:{user_id}:{request.session_id}:{request.turn_id}"
+    try:
+        lock = _resolve_redis_service().client.lock(key, timeout=3600, thread_local=False)
+        acquired = lock.acquire(blocking=False)
+    except Exception as exc:
+        raise HTTPException(503, "Nachrichtenabgleich vorübergehend nicht verfügbar.") from exc
+    if not acquired:
+        raise HTTPException(409, "Diese Nachricht wird bereits verarbeitet.")
+    try:
+        if db.query(MoodHistoryEntry.id).filter_by(
+            user_id=user_id, session_id=request.session_id,
+            turn_key=f"turn:{request.turn_id}",
+        ).first() is not None:
+            raise HTTPException(409, "Diese Nachricht wurde bereits beantwortet. Bitte lade den Chat neu.")
+        yield
+    finally:
+        _release_session_lock(lock)
 
 
 def _acquire_session_lock(session_id: int):
@@ -130,6 +163,21 @@ def _release_session_lock(lock) -> None:
         logger.debug(f"Session generation lock release skipped: {e}")
 
 
+async def acquire_stream_lock(acquire, session_id):
+    """Redis acquisition can finish in its worker after the HTTP client left."""
+    pending = asyncio.create_task(asyncio.to_thread(acquire, session_id))
+
+    def release_late(task):
+        if not task.cancelled() and task.exception() is None:
+            _release_session_lock(task.result())
+
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        pending.add_done_callback(release_late)
+        raise
+
+
 async def _race_with_lock_lost(coro_or_future, lock_lost_event: Optional[asyncio.Event]):
     """
     Awaits an async operation while watching lock_lost_event.
@@ -137,28 +185,19 @@ async def _race_with_lock_lost(coro_or_future, lock_lost_event: Optional[asyncio
     if lock_lost_event is None:
         return await coro_or_future
 
-    if lock_lost_event.is_set():
-        raise SessionLockLostError("Sitzungskoordination wurde unterbrochen (Lease-Verlust).")
-
     op_task = asyncio.ensure_future(coro_or_future)
     lost_task = asyncio.ensure_future(lock_lost_event.wait())
-
-    done, pending = await asyncio.wait(
-        {op_task, lost_task},
-        return_when=asyncio.FIRST_COMPLETED
-    )
-
-    for p in pending:
-        p.cancel()
-        try:
-            await p
-        except (asyncio.CancelledError, Exception):
-            pass
-
-    if lost_task in done:
-        raise SessionLockLostError("Sitzungskoordination wurde während der Operation unterbrochen (Lease-Verlust).")
-
-    return await op_task
+    try:
+        if not lock_lost_event.is_set():
+            await asyncio.wait({op_task, lost_task}, return_when=asyncio.FIRST_COMPLETED)
+        if lock_lost_event.is_set():
+            raise SessionLockLostError("Sitzungskoordination wurde während der Operation unterbrochen (Lease-Verlust).")
+        return await op_task
+    finally:
+        for task in (op_task, lost_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(op_task, lost_task, return_exceptions=True)
 
 
 async def _with_lock_lost_guard(async_iterable, lock_lost_event: Optional[asyncio.Event]):
@@ -172,33 +211,21 @@ async def _with_lock_lost_guard(async_iterable, lock_lost_event: Optional[asynci
 
     iterator = async_iterable.__aiter__()
     while True:
-        if lock_lost_event.is_set():
-            raise SessionLockLostError("Sitzungskoordination wurde während des Streamings unterbrochen (Lease-Verlust).")
-
-        next_task = asyncio.ensure_future(iterator.__anext__())
-        lost_task = asyncio.ensure_future(lock_lost_event.wait())
-
-        done, pending = await asyncio.wait(
-            {next_task, lost_task},
-            return_when=asyncio.FIRST_COMPLETED
-        )
-
-        for p in pending:
-            p.cancel()
-            try:
-                await p
-            except (asyncio.CancelledError, Exception):
-                pass
-
-        if lost_task in done:
-            raise SessionLockLostError("Sitzungskoordination wurde während des Streamings unterbrochen (Lease-Verlust).")
-
         try:
-            item = await next_task
+            item = await _race_with_lock_lost(iterator.__anext__(), lock_lost_event)
         except StopAsyncIteration:
             break
-
         yield item
+
+
+class ChatStreamResponse(StreamingResponse):
+    """ASGI may disconnect during send, while both generators are suspended."""
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            with CancelScope(shield=True):
+                await self.body_iterator.aclose()
 
 
 async def _with_sse_keepalive(source, interval: float = SSE_KEEPALIVE_INTERVAL):
@@ -221,15 +248,18 @@ async def _with_sse_keepalive(source, interval: float = SSE_KEEPALIVE_INTERVAL):
             else:
                 yield ": keep-alive\n\n"
     finally:
-        if pending is not None:
-            pending.cancel()
-            try:
-                await pending
-            except (asyncio.CancelledError, StopAsyncIteration, Exception):
-                pass
-        aclose = getattr(source, "aclose", None)
-        if aclose is not None:
-            try:
-                await aclose()
-            except Exception:
-                pass
+        # Starlette cancels the enclosing AnyIO scope on disconnect.
+        # Let the generator finish its finally block even on repeated cancellation.
+        with CancelScope(shield=True):
+            if pending is not None:
+                pending.cancel()
+                try:
+                    await pending
+                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                    pass
+            aclose = getattr(source, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
