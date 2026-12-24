@@ -47,12 +47,17 @@ def reply_evidence(case: Fixture) -> str:
     if (not history or len(history) != 2 or history[0] != ("user", case.message)
             or history[1][0] != "assistant"):
         return "unknown"
-    text = " ".join(history[1][1].casefold().split())
+    return classify_reply(case.message, history[1][1])
+
+
+def classify_reply(message: str, reply: str) -> str:
+    """Local only. The caller has verified the repeated user/assistant pair."""
+    text = " ".join(reply.casefold().split())
     if (not text or text.endswith(("…", "...", "?"))
             or re.fullmatch(r"(?:(?:dazu habe ich|ich habe dazu) (?:leider )?keine "
-                            r"(?:informationen|angaben)|das weiß ich (?:leider )?nicht)[.!]?", text)):
+                            r"(?:informationen|angaben)|das weiss ich (?:leider )?nicht)[.!]?", text)):
         return "no_answer"
-    question = " ".join(case.message.casefold().split())
+    question = " ".join(message.casefold().split())
     if (len(text.split()) == 1 and re.fullmatch(
             r"was (?:haben|hatten) wir (?:(?:damals|früher|zuletzt) )?"
             r"(?:beschlossen|vereinbart|entschieden)\?", question)):

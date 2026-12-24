@@ -4,9 +4,29 @@ Der lokale Beobachter in `app/services/recall_shadow.py` bewertet, ob ein automa
 
 ## Clef als optionaler Berater
 
-Standardmäßig sind beide Clef-Schalter aus. Der Schalter `RECALL_SHADOW_ENABLED` bleibt Voraussetzung für jede Beobachtung im Chat. Bei zusätzlichem `CLEF_SHADOW_ENABLED=true` wertet der Beobachter lokal aus, ob eine Mischfrage mit Uhrzeit oder eine wiederholte historische Frage für einen Vergleich infrage kommt. Ohne bestätigte Sitzung, bei ausgeschaltetem Gedächtnis, Textfortsetzung oder ungeklärtem Ziel bleibt der Berater ausgeschlossen.
+Standardmäßig sind alle Clef-Schalter aus. Der Schalter `RECALL_SHADOW_ENABLED` bleibt Voraussetzung für jede Beobachtung im Chat. Bei zusätzlichem `CLEF_SHADOW_ENABLED=true` wertet der Beobachter lokal aus, ob eine Mischfrage mit Uhrzeit oder eine wiederholte historische Frage für einen Vergleich infrage kommt. Ohne bestätigte Sitzung, bei ausgeschaltetem Gedächtnis, Textfortsetzung oder ungeklärtem Ziel bleibt der Berater ausgeschlossen.
 
-Die Auswertung beeinflusst weder Prompt, Werkzeuge, Speicher noch Abruf. Sie liefert keine Entscheidung an den Chat zurück. Der Beobachter protokolliert ausschließlich Kategorien. Bei einer exakten Übereinstimmung von Nachricht und beobachtetem Verlaufsfenster mit einem synthetischen Testfall kann er eine aufgezeichnete Modellentscheidung lokal vergleichen. Andere Nachrichten erhalten keinen erfundenen Modellwert. Der Streaming-Beobachter sieht höchstens die letzten zwei Einträge. Der normale Chat lädt für diesen Zweck keine zusätzliche Historie.
+Die Auswertung beeinflusst weder Prompt, Werkzeuge, Speicher noch Abruf. Sie liefert keine Entscheidung an den Chat zurück. Der Beobachter protokolliert ausschließlich Kategorien. Im bisherigen Testmodus kann er bei einer exakten Übereinstimmung von Nachricht und Verlaufsfenster mit einem synthetischen Fall eine aufgezeichnete Modellentscheidung lokal vergleichen. Dieser Testmodus lädt keine zusätzliche Historie.
+
+## Lokaler Probelauf für reguläre Chats
+
+Für eine isolierte Erprobung gelten diese Einstellungen im jeweiligen Backend- und SSE-Prozess.
+
+```dotenv
+RECALL_SHADOW_ENABLED=true
+CLEF_SHADOW_ENABLED=true
+CLEF_CHAT_SHADOW_ENABLED=true
+CLEF_SHADOW_CLOUD_ENABLED=false
+CLEF_SHADOW_PROBE_CASE=
+```
+
+Der Probelauf hat im Chat Vorrang vor der synthetischen Wiedergabe und dem automatischen Start einer Cloud-Probe. Auch eine exakte Übereinstimmung mit einem freigeschalteten Testfall startet hier keinen Clef-Aufruf. Die separate CLI bleibt auf synthetische Fälle begrenzt. Zum Abschalten des Probelaufs `CLEF_CHAT_SHADOW_ENABLED=false` setzen und die Prozesse neu starten. Für den reinen Recall-Beobachter auch `CLEF_SHADOW_ENABLED=false` setzen.
+
+Beide Chatwege bewerten nur angemeldete Textanfragen mit aktivem Gedächtnis und gebundener Sitzung. SSE verwendet das bereits geladene Ende des Verlaufs vor dem Entfernen unbeantworteter Fragen. Im normalen Chat kann für mögliche Kandidaten eine zusätzliche lokale Leseabfrage anfallen. Sie verknüpft Sitzung und Benutzer, lädt maximal zwei Einträge und begrenzt die Textlänge. Die Auswertung verwirft Einträge über 4096 Zeichen, fehlende Sitzungen und unbeantwortete letzte Nutzernachrichten. Die zusätzlich gelesenen Daten gelangen nicht in den Prompt.
+
+Das Ereignis `clef_chat_shadow v=1` enthält nur den Chatweg, Grund, lokale Belegkategorie, Kandidatenstatus und `advisor=not_called`. Es enthält keine Texte, IDs oder Modellantworten. Eine wiederholte offene Frage mit dem Antwortfragment „Wetter“ ergibt `fragment / abstain`. Bei „Wir nehmen Grün.“ lautet die Kategorie `assistant_only / check_history`. Eine frühere Assistentenantwort bestätigt keine Tatsache. Bei einer Uhrzeitfrage mit zweitem Anliegen erfordert `check_history` zusätzlich einen Hinweis auf einen früheren Bezug. Die Kategorien sind Heuristiken. Sie veranlassen keine Suche.
+
+Für den Offline-Vergleich im Verzeichnis `app` dient `python -m services.clef_chat_shadow`. Er stellt die lokale Einstufung der festen Testfälle und die Auswertung archivierter Clef-Antworten getrennt dar. `no_recording` bedeutet, dass es keine Aufzeichnung gibt. Für die spätere Beratung mit echten Chatdaten fehlen noch eine eigenständige Nutzerfreigabe, ein begrenztes Datenformat und die Freigabe für eine Wirkung auf den Abruf.
 
 ### Lokale Wiedergabe
 
@@ -153,7 +173,7 @@ recall_shadow v=2 route=stream policy=deny need=bound_history_only reason=text_r
 * `availability` beschreibt die Antwortvorlage. `na` bedeutet, dass keine Vorlage geprüft wurde. `bound_present` bezeichnet eine gebundene Antwort, `empty` ein leeres geladenes Fenster und `missing` ein Fenster ohne verwendbare letzte Antwort. `unknown` steht für unbekannten Verlauf oder ungeklärte Bindung, `invalid` für eine ausdrücklich ungültige Sitzung. Auch eine gebundene Antwort kann unvollständig sein.
 * `policy` beschreibt die hypothetische Zulässigkeit eines automatischen Abrufs. `deny` steht für einen Ausschluss durch Modus, deaktiviertes Gedächtnis oder ungültigen Sitzungskontext. `unknown` bedeutet fehlende Angaben. `allow` setzt aktiviertes Gedächtnis und bestätigte Sitzung voraus. Es erteilt keine Zugriffsrechte auf einzelne Quellen, andere Sitzungen, Projekte oder Werkzeuge.
 * `need` unterscheidet `direct` (direkt beantwortbar), `bound_history_only` (gebundener Verlauf), `recall_candidate` (möglicher Erinnerungsbedarf), `ambiguous` (unklarer Bezug) und `unavailable` (keine belastbare Regel oder fehlende Eingaben). `reason` nennt die auslösende Regel. Die Regeln sind überwiegend deutschsprachig. Eine wiederholte Frage mit vorangegangener Antwort ist ein Hinweis auf Gesprächsbezug, kein Nachweis eines erledigten Auftrags.
-* `history` unterscheidet `unknown`, `empty` und `present`. Im normalen Chat werden Verlauf und Einstellungen nur ausgewertet, falls der jeweilige Pfad sie ohnehin geladen hat. Der Beobachter läuft dort beim Verlassen des Handlers. Beim Streaming wird nach der Sitzungsprüfung und dem Laden der Historie unter der Generierungssperre beobachtet. Vorher abgewiesene Streams erreichen diesen Punkt nicht.
+* `history` unterscheidet `unknown`, `empty` und `present`. Im normalen Chat nutzen Recall-Gate und lokaler Clef-Probelauf für passende Fragen denselben geprüften Verlauf vor dem Speichern der neuen Nachricht. Eine eigene leere Sitzung ergibt `empty`. Bei fehlender Bestätigung oder Lesefehlern bleibt der Status `unknown`. Außerhalb des Probelaufs wertet das Gate nur ohnehin geladene Daten aus. Der Beobachter läuft dort beim Verlassen des Handlers. Beim Streaming wird nach der Sitzungsprüfung und dem Laden der Historie unter der Generierungssperre beobachtet. Vorher abgewiesene Streams erreichen diesen Punkt nicht.
 * `concept_calls` zählt im Streamingrouter die versuchten automatischen Aufrufe von `get_relevant_context` einschließlich einer möglichen zweiten Korrektursuche. Andere Abfragen, explizite Werkzeuge und Trefferzahlen sind darin nicht enthalten. Die Entscheidung verwendet weder diese Zahl noch die Treffer. Der normale Chat hat an dieser Stelle keine automatische Konzeptsuche.
 * `decision_us` misst nur die lokale Entscheidung in Mikrosekunden. Eingaben, Quellen, Namen und IDs werden im Shadow-Ereignis nicht ausgegeben. Bestehende Anwendungslogs haben eigene Regeln.
 

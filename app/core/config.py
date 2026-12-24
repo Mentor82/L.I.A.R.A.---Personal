@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     linep_enabled: bool = False
     recall_shadow_enabled: bool = False
     clef_shadow_enabled: bool = False
+    clef_chat_shadow_enabled: bool = False
     clef_shadow_cloud_enabled: bool = False
     clef_shadow_revision: str = ""
     clef_shadow_key_file: str = ""

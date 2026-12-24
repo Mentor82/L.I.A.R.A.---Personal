@@ -19,6 +19,7 @@ from liara_engine.nlp.reply_review import reply_review
 from liara_engine.nlp.task_continuation import continuation, is_text_resume
 from services.linep_provider import LinepOutputLimitError
 from services.recall_shadow import observe as observe_recall
+from services.clef_chat_shadow import message_snapshot, observe_chat
 from services.chat_model_info import (
     estimate_ram_needed,
     recommended_for_system,
@@ -45,6 +46,7 @@ from services.image_generation import get_image_generation_service
 from services.user_preferences_service import get_user_preferences
 from services.clock_request import temporal_prompt
 from services.answer_quality import AnswerQuality
+from services.chat_tool_reply import format_tool_result, safe_reply
 from services.chat_reads import SUMMARY, read_context, read_plan
 from services.prompt_builder import (
     build_personality_and_instructions_block, build_diagram_instructions,
@@ -187,45 +189,13 @@ WICHTIG:
 - Nutze Tools NUR wenn du aktuelle/externe Daten brauchst
 - Bei Wetter, Standort, Web-Suche → Tool verwenden
 - Bei allgemeinen Fragen → OHNE Tool antworten
-- Wenn Tool verwendet: Antworte ERST mit <tool_call>, dann warte auf Result
+- Genau ein <tool_call> pro Antwort, ohne Begleittext. Nutze nur angebotene Tools.
+- Für weitere Teilfragen ohne Daten frage nach. Erfinde keine Gedächtnissuche.
 - Nach Tool-Result: Beantworte die Frage mit den erhaltenen Daten
 
 {build_consent_required_instructions()}
 """
 
-
-def _format_tool_result_for_llm(tool_result: Dict) -> str:
-    """
-    Formatiert Tool-Result für LLM-Konsum
-    """
-    if not tool_result.get("success"):
-        return f"Tool-Fehler: {tool_result.get('error', 'Unbekannter Fehler')}"
-    
-    result_data = tool_result.get("result", {})
-    tool_name = tool_result.get("tool", "unknown")
-    
-    # Formatierung basierend auf Tool-Typ
-    if tool_name == "web_search":
-        summary = result_data.get("summary", "")
-        return f"Web-Suche Ergebnis:\n{summary}"
-    
-    elif tool_name == "get_weather":
-        temp = result_data.get("temperature", "?")
-        condition = result_data.get("condition", "unbekannt")
-        city = result_data.get("city", "")
-        return f"Wetter in {city}: {temp}°C, {condition}"
-    
-    elif tool_name == "detect_location":
-        city = result_data.get("city", "")
-        country = result_data.get("country", "")
-        return f"Standort: {city}, {country}"
-    
-    elif tool_name == "get_current_time":
-        return f"Aktuelle Zeit: {result_data.get('formatted', '')} ({result_data.get('timezone', '')})"
-    
-    # Fallback: JSON dump
-    import json
-    return json.dumps(result_data, ensure_ascii=False, indent=2)
 
 
 @router.get("/models")
@@ -527,7 +497,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             message=request.message
         )
     
-    history = direct = user_prefs = None
+    history = direct = user_prefs = snapshot = None
     try:
         if request.session_id and (MoodSystem.needs_context(request.message) or continuation(request.message)):
             from services.chat_stream.prompt_stage import load_canonical_history
@@ -759,6 +729,14 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             # 7b. Per-User Preferences: Personality-Preset + Individuelle Anweisungen
             user_prefs = get_user_preferences(db, current_user.id)
 
+        plain = not (direct or request.attachments or request.context or action_result or plan)
+        snapshot = message_snapshot(
+            request.message, db=request_db, user_id=current_user.id, session_id=request.session_id,
+            history=history, memory_enabled=user_prefs.get("memory_enabled"), plain=plain,
+        )
+        observe_chat(request.message, route="message", history=snapshot, session_verified=snapshot is not None,
+                     memory_enabled=user_prefs.get("memory_enabled"), plain=plain)
+
         personality_instructions_block = "\n\n".join((
             build_personality_and_instructions_block(
                 current_user.username, user_prefs["personality"], user_prefs["custom_instructions"]
@@ -885,16 +863,12 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
                 "die ursprüngliche Frage direkt. Keine weiteren Aufrufe oder XML-Blöcke."
             )
             response_text = ask_liara(
-                message="Werkzeugergebnis:\n" + _format_tool_result_for_llm(tool_result),
+                message="Werkzeugergebnis:\n" + format_tool_result(tool_result),
                 context=context_with_mood + "\n\nUrsprüngliche Frage:\n" + request.message,
                 custom_system_prompt=final_prompt,
             )
-            if get_tool_parser().contains_tool_call(response_text):
-                if tool_result.get("success") and tool_result.get("tool") == "get_current_time":
-                    response_text = _format_tool_result_for_llm(tool_result)
-                else:
-                    response_text = "Keine abschließende Antwort erhalten. Bitte prüfe den Werkzeugstatus."
-        
+        response_text = safe_reply(response_text, request.message, tool_result,
+                                   offered if not plan else (), user_prefs["custom_instructions"])
         response_text = review.check(response_text) if review else quality.finish(response_text)
         new_mood = finish_mood(response_text)
         # Mirko Debug Logging
@@ -952,7 +926,7 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             )
             response.raise_for_status()
             result = response.json()
-            response_text = result["message"]["content"]
+            response_text = safe_reply(result["message"]["content"], request.message)
             if not result.get("done") or result.get("done_reason") == "length" or not response_text.strip():
                 raise ValueError("Keine vollständige Antwort erhalten.")
 
@@ -977,9 +951,9 @@ async def _chat_with_liara(request: ChatRequest, current_user: User, db: Session
             detail=f"Chat error: {str(e)}"
         )
     finally:
-        observe_recall(request.message, history=history, local=bool(direct),
+        observe_recall(request.message, history=snapshot if snapshot is not None else history, local=bool(direct),
                        memory_enabled=user_prefs.get("memory_enabled") if user_prefs else None,
-                       session_verified=True if history else None)
+                       session_verified=True if snapshot is not None or history else None)
 
 
 class ImageGenerationRequest(BaseModel):

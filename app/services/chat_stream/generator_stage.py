@@ -29,6 +29,7 @@ from services.tool_parser import ToolCall
 from services.tool_run import PLAN, ToolRun
 from services.chat_reads import SUMMARY, model_result, read_plan
 from services.recall_shadow import observe as observe_recall
+from services.clef_chat_shadow import observe_chat
 from services.tool_dispatch import InvalidToolCall, ToolDispatch
 
 from services.chat_stream.lock_guard import (
@@ -96,6 +97,7 @@ async def stream_ollama_response(
     partial_reply=None,
     reply_prompt_id=None,
     shadow_concept_calls=None,
+    shadow_plain_chat=False,
 ) -> AsyncGenerator[str, None]:
     """Streame Ollama-Response via Server-Sent Events."""
     use_cluster = cluster_configured()
@@ -165,6 +167,8 @@ async def stream_ollama_response(
 
     direct = local_reply(message, history=conversation_history)
     if shadow_concept_calls is not None:
+        observe_chat(message, history=shadow_history, memory_enabled=memory_enabled,
+                     session_verified=bool(user_id and session_id), plain=shadow_plain_chat and not direct)
         observe_recall(message, history=shadow_history,
                        local=bool(direct), memory_enabled=memory_enabled,
                        session_verified=bool(user_id and session_id), stream_calls=shadow_concept_calls)

@@ -360,6 +360,9 @@ async def stream_chat(
             action_result=action_result,
             memory_context=relevant_concepts,
             shadow_concept_calls=concept_calls,
+            shadow_plain_chat=bool(session_id and session_id == request.session_id and not (
+                request.context or request.images or used_tools or request.reply_to_id
+                or request.reply_prompt_id or request.partial_reply)),
             conversation_history=None,
             session_id=session_id,
             user_id=current_user.id,

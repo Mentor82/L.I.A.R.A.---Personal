@@ -184,3 +184,44 @@ async def test_normal_chat_finishes_after_one_clock_call(store, stream_environme
     assert "12:47:25" in last.kwargs["message"]
     assert "12:47:25" in result.response and "<tool_call>" not in result.response
     assert persisted.call_args.args[4] == result.response
+
+
+@pytest.mark.asyncio
+async def test_mixed_clock_rejected_batch_never_reaches_history(store, monkeypatch, caplog):
+    import logging
+    from services import recall_shadow
+
+    caplog.set_level(logging.INFO, logger=recall_shadow.__name__)
+    monkeypatch.setattr(recall_shadow.settings, "recall_shadow_enabled", True)
+    monkeypatch.setattr(recall_shadow.settings, "clef_shadow_enabled", True)
+    monkeypatch.setattr(recall_shadow.settings, "clef_chat_shadow_enabled", True)
+    user = SimpleNamespace(id=1, username="qa", full_name="QA")
+    request = chat.ChatRequest(message="Wie spät ist es und was war unser Treffpunkt?", session_id=42)
+    batch = XML + '\n\n<tool_call>{"tool":"search_memory","parameters":{"query":"Treffpunkt"}}</tool_call>'
+    with (
+        patch.object(chat, "get_user_preferences", return_value=dict(
+            personality=None, custom_instructions="Meine Zeitzone ist Asia/Tokyo", memory_enabled=True)),
+        patch.object(chat, "get_config_service") as config,
+        patch.object(chat, "get_tool_executor") as executor,
+        patch.object(chat, "persist_chat_turn") as persisted,
+        patch("liara_engine.nlp.ollama_client.ask_liara", return_value=batch) as ask,
+    ):
+        config.return_value.get_system_prompt.return_value = ""
+        result = await chat.chat_with_liara(request, user, store)
+    executor.assert_not_called()
+    ask.assert_called_once()
+    assert "Asia/Tokyo" in result.response and "Treffpunkt" in result.response
+    assert "tool_call" not in result.response and "search_memory" not in result.response
+    assert persisted.call_args.args[4] == result.response
+    assert "policy=allow need=ambiguous reason=mixed_clock history=empty" in caplog.text
+
+
+@pytest.mark.parametrize("reply", [XML + XML, "Moment ... " + XML, "<tool_call>{", "</TOOL_CALL>"])
+def test_invalid_tool_reply_is_not_a_final_answer(reply):
+    from services.chat_tool_reply import safe_reply
+
+    assert "tool_call" not in safe_reply(reply, "Hallo").lower()
+    assert safe_reply(reply, "Zeige ein Beispiel für tool_call") == reply
+    assert "12:34" in safe_reply(reply, "Wie spät ist es?", {
+        "success": True, "tool": "get_current_time", "result": {"formatted": "12:34"},
+    })

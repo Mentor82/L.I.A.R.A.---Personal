@@ -131,7 +131,9 @@ def observe(message, *, history, local, memory_enabled, session_verified, stream
             "on" if memory_enabled is True else "off" if memory_enabled is False else "unknown",
             stream_calls or 0, elapsed, decision.availability,
         )
-        if settings.clef_shadow_enabled:
+        # The regular-chat pilot is local only, even for an exact match
+        # with an armed synthetic case. CLI probes remain independent.
+        if settings.clef_shadow_enabled and not settings.clef_chat_shadow_enabled:
             from services.clef_shadow import observe_local
             observe_local(decision, message, history)
     except Exception:
