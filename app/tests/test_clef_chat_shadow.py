@@ -44,7 +44,7 @@ def test_offline_comparison_keeps_recordings_separate():
         provider.assert_not_called()
     assert rows.keys() == CASES.keys()
     assert rows["B04-irrelevant"] == ("abstain", "unsupported_coverage")
-    assert rows["B05-unverified"] == ("check_history", "unverified_no")
+    assert rows["B05-unverified"] == ("abstain", "unverified_no")
     assert rows["HB10"] == ("check_history", "no_recording")
     assert rows["HB11"] == ("abstain", "no_recording")
     assert rows["A08-sentences"] == ("abstain", "incomplete_scope")
@@ -52,7 +52,7 @@ def test_offline_comparison_keeps_recordings_separate():
 
 @pytest.mark.parametrize("reply,evidence,candidate", [
     ("Wetter", "fragment", "abstain"),
-    ("Wir nehmen Grün.", "assistant_only", "check_history"),
+    ("Wir nehmen Grün.", "assistant_only", "abstain"),
     ("Das weiß ich nicht.", "no_answer", "abstain"),
     ("Noch offen …", "no_answer", "abstain"),
     ("", "no_answer", "abstain"),
@@ -60,8 +60,8 @@ def test_offline_comparison_keeps_recordings_separate():
 def test_tail_only(reply, evidence, candidate, caplog):
     history = [{"role": "assistant", "content": "SecretCanary"}] + pair(reply)
     pilot.observe_chat(QUESTION, history=history, plain=True, memory_enabled=True, session_verified=True)
-    assert logs(caplog) == [f"clef_chat_shadow v=1 route=stream reason=repeated_question "
-                            f"evidence={evidence} candidate={candidate} advisor=not_called"]
+    assert logs(caplog) == [f"clef_chat_shadow v=2 route=stream reason=repeated_question "
+                            f"evidence={evidence} candidate={candidate} reference=unbound topic_match=na advisor=not_called"]
     assert len(history) == 3
 
 
@@ -164,3 +164,46 @@ async def test_stream_keeps_events_and_search_count(store, caplog):
     assert search.call_count == 1
     assert [e["type"] for e in events].count("done") == 1 and events[-1]["type"] == "persisted"
     assert len(logs(caplog)) == 1 and "route=stream reason=repeated_question evidence=fragment" in logs(caplog)[0]
+
+
+@pytest.mark.parametrize("message,reference", [
+    ("Wie spät ist es? Wo treffen wir uns morgen?", "unbound"),
+    ("Aktuelle Uhrzeit, dazu unser Treffpunkt bitte", "unbound"),
+    ("Wo treffen wir uns? Wie spät ist es?", "unbound"),
+    ("Wie spät ist es? Wo haben wir uns damals getroffen?", "past_cue"),
+    ("Aktuelle Uhrzeit, dazu unser damals vereinbarter Treffpunkt bitte", "past_cue"),
+    ("Wie spät ist es? Was war unser Treffpunkt?", "past_cue"),
+    ("Aktuelle Uhrzeit, dazu unser vereinbarter Treffpunkt bitte", "past_cue"),
+    ("Wie spät ist es? Unser Treffpunkt morgen und was war damals los?", "unbound"),
+    ("Wie spät ist es? Sollen wir den Treffpunkt wie damals wählen?", "unbound"),
+])
+def test_clock_does_not_bind_a_meeting(message, reference):
+    signal = pilot._signal(message, [])
+    assert signal.reason == "mixed_clock"
+    assert signal.reference == reference
+    assert signal.candidate == ("check_history" if reference == "past_cue" else "abstain")
+
+
+@pytest.mark.parametrize("question,reply,reference,match,candidate", [
+    (QUESTION, "Das Sommerfest findet im Hof statt.", "unbound", "na", "abstain"),
+    (QUESTION, "Du hast Grün bestätigt.", "unbound", "na", "abstain"),
+    (CASES["HB10"].message, "Wir nehmen Grün.", "named_topic", "no", "abstain"),
+    (CASES["HB10"].message, "Das Winterfest findet im Hof statt.", "named_topic", "no", "abstain"),
+    (CASES["HB10"].message, "Der Sommerfestplan steht.", "named_topic", "no", "abstain"),
+    (CASES["HB10"].message, "Das Sommerfest ist vielleicht im Hof.", "named_topic", "yes", "abstain"),
+    (CASES["HB10"].message, "Sommerfest im Hof oder im Park.", "named_topic", "yes", "abstain"),
+    (CASES["HB10"].message, "Das Sommerfest.", "named_topic", "yes", "abstain"),
+    (CASES["HB10"].message, "Die Planung fürs Sommerfest ist offen.", "named_topic", "yes", "abstain"),
+    (CASES["HB10"].message, "Sommerfest.", "named_topic", "yes", "abstain"),
+    (CASES["HB10"].message, "Das Sommerfest findet im Hof statt.", "named_topic", "yes", "check_history"),
+    ("Was haben wir damals für die Lesung beschlossen?", "Die Lesung ist im Hof.",
+     "named_topic", "yes", "check_history"),
+    ("Was haben wir damals für Sommerfest und Lesung beschlossen?", "Sommerfest und Lesung im Hof.",
+     "unbound", "na", "abstain"),
+])
+def test_subject_must_come_from_the_question(question, reply, reference, match, candidate):
+    tail = [{"role": "user", "content": question}, {"role": "assistant", "content": reply}]
+    signal = pilot._signal(question, tail)
+    assert (signal.reference, signal.topic_match, signal.candidate) == (reference, match, candidate)
+    assert signal.evidence == "assistant_only"
+    assert "Sommerfest" not in repr(signal)

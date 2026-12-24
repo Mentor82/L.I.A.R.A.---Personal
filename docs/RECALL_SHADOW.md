@@ -24,9 +24,35 @@ Der Probelauf hat im Chat Vorrang vor der synthetischen Wiedergabe und dem autom
 
 Beide Chatwege bewerten nur angemeldete Textanfragen mit aktivem Gedächtnis und gebundener Sitzung. SSE verwendet das bereits geladene Ende des Verlaufs vor dem Entfernen unbeantworteter Fragen. Im normalen Chat kann für mögliche Kandidaten eine zusätzliche lokale Leseabfrage anfallen. Sie verknüpft Sitzung und Benutzer, lädt maximal zwei Einträge und begrenzt die Textlänge. Die Auswertung verwirft Einträge über 4096 Zeichen, fehlende Sitzungen und unbeantwortete letzte Nutzernachrichten. Die zusätzlich gelesenen Daten gelangen nicht in den Prompt.
 
-Das Ereignis `clef_chat_shadow v=1` enthält nur den Chatweg, Grund, lokale Belegkategorie, Kandidatenstatus und `advisor=not_called`. Es enthält keine Texte, IDs oder Modellantworten. Eine wiederholte offene Frage mit dem Antwortfragment „Wetter“ ergibt `fragment / abstain`. Bei „Wir nehmen Grün.“ lautet die Kategorie `assistant_only / check_history`. Eine frühere Assistentenantwort bestätigt keine Tatsache. Bei einer Uhrzeitfrage mit zweitem Anliegen erfordert `check_history` zusätzlich einen Hinweis auf einen früheren Bezug. Die Kategorien sind Heuristiken. Sie veranlassen keine Suche.
+Das Ereignis `clef_chat_shadow v=2` protokolliert ausschließlich Kategorien. Die Felder `reference` und `topic_match` ergänzen Chatweg, Grund, Belegkategorie, Kandidatenstatus und `advisor=not_called`. Texte, Themen und Kennungen bleiben außerhalb des Logs.
+
+- `unbound` bedeutet, dass ein zeitlicher oder thematischer Bezug fehlt oder mehrdeutig ist. „Unser Treffpunkt“ allein ist kein Verweis auf eine frühere Absprache.
+- `past_cue` kennzeichnet einen Hinweis auf die Vergangenheit. Er identifiziert keinen konkreten Termin.
+- `named_topic` kennzeichnet ein in der wiederholten Beschlussfrage genanntes Thema. Der Beobachter prüft, ob die Assistentenantwort die Wortfolge enthält (`topic_match=yes/no`). Bei den übrigen Fällen steht dort `na`. Für andere Fragemuster bleibt die Referenz `unchecked`.
+- `assistant_only` belegt ausschließlich die Herkunft aus einer Assistentenantwort. Weder ein Worttreffer noch eine behauptete Nutzerbestätigung in dieser Antwort beweist einen Beschluss. Mehrdeutige Fragen und erkennbar unsichere Antworten auf Beschlussfragen führen zu `abstain`.
+
+Die Prüfung verwendet nur die letzten beiden zulässigen Einträge. Bei einer exakten Wiederholung besteht dieses Paar aus der früheren Frage und der Assistentenantwort. Eine unabhängige Bestätigung lässt sich daraus nicht ableiten. `check_history` ist eine lokale Prüfhypothese und erteilt keine Abrufberechtigung.
 
 Für den Offline-Vergleich im Verzeichnis `app` dient `python -m services.clef_chat_shadow`. Er stellt die lokale Einstufung der festen Testfälle und die Auswertung archivierter Clef-Antworten getrennt dar. `no_recording` bedeutet, dass es keine Aufzeichnung gibt. Für die spätere Beratung mit echten Chatdaten fehlen noch eine eigenständige Nutzerfreigabe, ein begrenztes Datenformat und die Freigabe für eine Wirkung auf den Abruf.
+
+### Vergleich der Chatwege ohne Netz- oder Modellaufrufe
+
+Im Verzeichnis `app` startet `python -m pytest -q tests/test_recall_chat_matrix.py` die Tests mit synthetischen Nachrichten, lokaler SQLite-Datenbank und simulierten Modellantworten. Die Tests rufen die Chat-Handler direkt auf. Für jede Zeile läuft jeder Chatweg mit demselben vorgegebenen Verlauf einmal mit deaktiviertem und einmal mit aktiviertem Recall-Gate. Verglichen werden die vollständigen Modellparameter **innerhalb desselben Chatwegs**. Bei aktiviertem Pilot müssen die beiden Wege dieselben lokalen Kategorien melden.
+
+| Fälle | Beobachteter Beleg | Erwartung im aktuellen Pilot |
+| --- | --- | --- |
+| A05, A06, A07 | `unverified` | `check_history` |
+| A08, A09 | `unclear` | `abstain` |
+| B04 | `fragment` | `abstain` |
+| B05 | `assistant_only` | `abstain` |
+| HB10 | `assistant_only` | `check_history` |
+| HB11 | `no_answer` | `abstain` |
+
+Diese Tabelle hält das heutige Verhalten fest. A09 enthält „unser Treffpunkt“, A08 fragt „Wo treffen wir uns?“. Beides kann Zukunftsplanung sein. Vor einem aktiven Abruf muss ein Test den konkreten Termin und seinen Zeitbezug unabhängig von der Uhrzeitfrage prüfen. B05 nennt keinen Gegenstand des Beschlusses. Bei HB10 ist „Sommerfest“ genannt und textlich abgedeckt. Es bleibt offen, welches Sommerfest gemeint ist und ob der genannte Ort tatsächlich beschlossen wurde. Für HB10 bedeutet `check_history` ausschließlich eine Prüfhypothese (`hypothesis_only`). Ohne eindeutige Ereignisbindung darf auch ein späterer aktiver Pilot daraus keinen Abruf ableiten.
+
+Die Tests prüfen je Durchlauf eine Modellanfrage, ein neues Nachrichtenpaar und die Ablehnung einer Wiederholung mit gleicher Turn-ID. SSE liefert genau einmal `done` und `persisted`. Bei aktiviertem Gedächtnis bleibt die bestehende Konzeptsuche für diese Eingaben bei einer Abfrage im Stream und keiner im normalen Chat. Zusätzliche Kontrollen betreffen das ausgeschaltete Gedächtnis, offene Fragen, das Zweierfenster, überlange Antworten und eine bereits belegte Turn-Sperre. Ältere widersprüchliche Aussagen dürfen die sichtbare Assistentenantwort nicht zu einer bestätigten Quelle aufwerten.
+
+Die Sperre wird simuliert. Echte konkurrierende unterschiedliche Turns, Widerruf während eines Abrufs, Fristüberschreitung und die Qualität einer späteren Quellenauswahl bleiben gesondert zu prüfen.
 
 ### Lokale Wiedergabe
 
